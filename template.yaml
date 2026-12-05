@@ -27,7 +27,7 @@ Parameters:
   MinMemoryGB:
     Type: String
     Default: '36'
-    Description: Minimum RAM in GB (36 catches all tiers > 32 GB: 36/48/64/128 GB).
+    Description: 'Minimum RAM in GB (36 catches all tiers > 32 GB: 36/48/64/128 GB).'
   MinStorageGB:
     Type: String
     Default: '1000'

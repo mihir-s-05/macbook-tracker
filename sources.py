@@ -8,6 +8,7 @@ import random
 import re
 import time
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 from urllib.parse import quote_plus, urlencode, urljoin
@@ -895,116 +896,185 @@ def scrape_all_sources(
 ) -> tuple[list[Listing], dict[str, str], tuple[str, ...]]:
     found: dict[str, Listing] = {}
     errors: dict[str, str] = {}
-    active_sources: list[str] = []
+    tasks: list[tuple[str, Callable[[], tuple[list[Listing], str | None]]]] = []
 
-    def run_multi(
+    def make_multi_runner(
         source: str,
         urls: tuple[str, ...],
         fetcher: Callable[[str], list[Listing]],
         *,
         require_non_empty: bool = True,
-    ) -> None:
-        active_sources.append(source)
-        collected: list[Listing] = []
-        failures: list[str] = []
-        for idx, url in enumerate(urls):
-            try:
-                items = fetcher(url)
-                collected.extend(items)
-            except Exception as exc:
-                failures.append(str(exc))
-            if idx + 1 < len(urls):
-                time.sleep(random.uniform(0.25, 0.55))
-        _merge(found, collected)
-        if collected:
-            LOG.info("%s: parsed %d listings", source, len(collected))
-        elif failures or require_non_empty:
-            msg = failures[-1] if failures else "parsed 0 listings"
-            LOG.warning("%s failed: %s", source, msg)
-            errors[source] = msg
+    ) -> Callable[[], tuple[list[Listing], str | None]]:
+        def _run() -> tuple[list[Listing], str | None]:
+            collected: list[Listing] = []
+            failures: list[str] = []
+            if len(urls) == 1:
+                try:
+                    collected.extend(fetcher(urls[0]))
+                except Exception as exc:
+                    failures.append(str(exc))
+            else:
+                with ThreadPoolExecutor(max_workers=min(4, len(urls))) as url_pool:
+                    futs = [url_pool.submit(fetcher, u) for u in urls]
+                    for fut in as_completed(futs):
+                        try:
+                            collected.extend(fut.result())
+                        except Exception as exc:
+                            failures.append(str(exc))
+            if collected:
+                LOG.info("%s: parsed %d listings", source, len(collected))
+                return collected, None
+            if failures or require_non_empty:
+                msg = failures[-1] if failures else "parsed 0 listings"
+                LOG.warning("%s failed: %s", source, msg)
+                return [], msg
+            return [], None
+
+        return _run
 
     # Always-on cloud-safe sources
-    run_multi(
-        "apple_refurb",
-        (APPLE_REFURB_URL,),
-        lambda u: scrape_apple_refurb(client.get(u)),
+    tasks.append(
+        (
+            "apple_refurb",
+            make_multi_runner(
+                "apple_refurb",
+                (APPLE_REFURB_URL,),
+                lambda u: scrape_apple_refurb(client.get(u)),
+            ),
+        )
     )
     if settings.enable_appleinsider:
-        run_multi(
-            "appleinsider",
-            APPLEINSIDER_URLS,
-            lambda u: scrape_appleinsider(client.get(u), page_url=u),
+        tasks.append(
+            (
+                "appleinsider",
+                make_multi_runner(
+                    "appleinsider",
+                    APPLEINSIDER_URLS,
+                    lambda u: scrape_appleinsider(client.get(u), page_url=u),
+                ),
+            )
         )
-    run_multi(
-        "owc",
-        OWC_URLS,
-        lambda u: scrape_owc(client.get(u), page_url=u),
+    tasks.append(
+        (
+            "owc",
+            make_multi_runner(
+                "owc",
+                OWC_URLS,
+                lambda u: scrape_owc(client.get(u), page_url=u),
+            ),
+        )
     )
-    run_multi(
-        "abt",
-        ABT_URLS,
-        lambda u: scrape_abt(client.get(u)),
+    tasks.append(
+        (
+            "abt",
+            make_multi_runner(
+                "abt",
+                ABT_URLS,
+                lambda u: scrape_abt(client.get(u)),
+            ),
+        )
     )
-    run_multi(
-        "slickdeals",
-        SLICKDEALS_RSS_URLS,
-        lambda u: scrape_slickdeals_rss(client.get(u)),
-        require_non_empty=False,
+    tasks.append(
+        (
+            "slickdeals",
+            make_multi_runner(
+                "slickdeals",
+                SLICKDEALS_RSS_URLS,
+                lambda u: scrape_slickdeals_rss(client.get(u)),
+                require_non_empty=False,
+            ),
+        )
     )
 
     # Optional / browser-impersonated / API sources
     if settings.bestbuy_api_key or settings.enable_bestbuy_html:
-        active_sources.append("bestbuy")
-        bb_items: list[Listing] = []
-        bb_errs: list[str] = []
-        if settings.bestbuy_api_key:
-            try:
-                bb_items = _fetch_bestbuy_api(client, settings.bestbuy_api_key)
-            except Exception as exc:
-                bb_errs.append(str(exc))
-        if not bb_items and settings.enable_bestbuy_html:
-            for url in BESTBUY_URLS:
+
+        def _run_bestbuy() -> tuple[list[Listing], str | None]:
+            bb_items: list[Listing] = []
+            bb_errs: list[str] = []
+            if settings.bestbuy_api_key:
                 try:
-                    bb_items.extend(_fetch_with_profiles(client, url, scrape_bestbuy_html))
+                    bb_items = _fetch_bestbuy_api(client, settings.bestbuy_api_key)
                 except Exception as exc:
                     bb_errs.append(str(exc))
-        _merge(found, bb_items)
-        if bb_items:
-            LOG.info("bestbuy: parsed %d listings", len(bb_items))
-        else:
-            errors["bestbuy"] = bb_errs[-1] if bb_errs else "parsed 0 listings"
+            if not bb_items and settings.enable_bestbuy_html:
+                for url in BESTBUY_URLS:
+                    try:
+                        bb_items.extend(_fetch_with_profiles(client, url, scrape_bestbuy_html))
+                    except Exception as exc:
+                        bb_errs.append(str(exc))
+            if bb_items:
+                LOG.info("bestbuy: parsed %d listings", len(bb_items))
+                return bb_items, None
+            return [], bb_errs[-1] if bb_errs else "parsed 0 listings"
+
+        tasks.append(("bestbuy", _run_bestbuy))
 
     if settings.ebay_client_id and settings.ebay_client_secret:
-        active_sources.append("ebay")
-        try:
-            ebay_items = fetch_ebay_api(client, settings)
-            _merge(found, ebay_items)
-            LOG.info("ebay: parsed %d listings", len(ebay_items))
-        except Exception as exc:
-            errors["ebay"] = str(exc)
+
+        def _run_ebay() -> tuple[list[Listing], str | None]:
+            try:
+                ebay_items = fetch_ebay_api(client, settings)
+                LOG.info("ebay: parsed %d listings", len(ebay_items))
+                return ebay_items, None
+            except Exception as exc:
+                return [], str(exc)
+
+        tasks.append(("ebay", _run_ebay))
 
     if settings.enable_bh:
-        run_multi("bh", BH_URLS, lambda u: _fetch_with_profiles(client, u, scrape_bh))
+        tasks.append(
+            ("bh", make_multi_runner("bh", BH_URLS, lambda u: _fetch_with_profiles(client, u, scrape_bh)))
+        )
 
     if settings.enable_microcenter:
-        run_multi(
-            "microcenter",
-            MICROCENTER_URLS,
-            lambda u: _fetch_with_profiles(client, u, scrape_microcenter),
+        tasks.append(
+            (
+                "microcenter",
+                make_multi_runner(
+                    "microcenter",
+                    MICROCENTER_URLS,
+                    lambda u: _fetch_with_profiles(client, u, scrape_microcenter),
+                ),
+            )
         )
 
     if settings.enable_amazon:
-        run_multi(
-            "amazon",
-            AMAZON_URLS,
-            lambda u: _fetch_with_profiles(client, u, scrape_amazon, ("safari", "chrome")),
+        tasks.append(
+            (
+                "amazon",
+                make_multi_runner(
+                    "amazon",
+                    AMAZON_URLS,
+                    lambda u: _fetch_with_profiles(client, u, scrape_amazon, ("safari", "chrome")),
+                ),
+            )
         )
 
     if settings.enable_adorama:
-        run_multi(
-            "adorama",
-            ADORAMA_URLS,
-            lambda u: _fetch_with_profiles(client, u, scrape_adorama),
+        tasks.append(
+            (
+                "adorama",
+                make_multi_runner(
+                    "adorama",
+                    ADORAMA_URLS,
+                    lambda u: _fetch_with_profiles(client, u, scrape_adorama),
+                ),
+            )
         )
 
-    return list(found.values()), errors, tuple(active_sources)
+    active_sources = tuple(source for source, _ in tasks)
+    with ThreadPoolExecutor(max_workers=min(8, len(tasks) or 1)) as pool:
+        future_map = {pool.submit(fn): source for source, fn in tasks}
+        for future in as_completed(future_map):
+            source = future_map[future]
+            try:
+                items, err = future.result()
+                _merge(found, items)
+                if err:
+                    errors[source] = err
+            except Exception as exc:
+                LOG.warning("%s worker failed: %s", source, exc)
+                errors[source] = str(exc)
+
+    return list(found.values()), errors, active_sources

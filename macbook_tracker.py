@@ -290,7 +290,15 @@ class Client:
 
     def __init__(self, timeout: int = 20):
         self.timeout = timeout
-        self.session = http.Session(impersonate="chrome") if HAS_CURL_CFFI else http.Session()
+        self._local = threading.local()
+
+    @property
+    def session(self) -> Any:
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            sess = http.Session(impersonate="chrome") if HAS_CURL_CFFI else http.Session()
+            self._local.session = sess
+        return sess
 
     def get(self, url: str, *, headers: dict[str, str] | None = None, profile: str | None = None) -> str:
         req_headers = dict(self.DEFAULT_HEADERS)

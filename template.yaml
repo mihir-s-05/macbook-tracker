@@ -118,7 +118,7 @@ Resources:
           MAX_STORAGE_GB: !Ref MaxStorageGB
           ALLOWED_CHIPS: !Ref AllowedChips
           ALLOWED_CONDITIONS: !Ref AllowedConditions
-          REQUEST_TIMEOUT_SECONDS: '15'
+          REQUEST_TIMEOUT_SECONDS: '12'
           REALERT_AFTER_HOURS: '6'
           NTFY_SERVER: !Ref NtfyServer
           NTFY_TOPIC: !Ref NtfyTopic

@@ -204,7 +204,7 @@ class Settings:
         "apple_certified_refurbished",
         "very_good_refurbished",
     )
-    poll_seconds: int = 300
+    poll_seconds: int = 60
     timeout: int = 20
     state_path: str = "./data/state.json"
     realert_hours: float = 6.0
@@ -253,7 +253,7 @@ class Settings:
             max_storage_gb=int(os.getenv("MAX_STORAGE_GB", "2048")),
             allowed_chips=allowed_chips,
             allowed_conditions=allowed_conditions,
-            poll_seconds=max(60, int(os.getenv("POLL_INTERVAL_SECONDS", "300"))),
+            poll_seconds=max(60, int(os.getenv("POLL_INTERVAL_SECONDS", "60"))),
             timeout=int(os.getenv("REQUEST_TIMEOUT_SECONDS", "20")),
             state_path=os.getenv("STATE_PATH", "./data/state.json"),
             realert_hours=float(os.getenv("REALERT_AFTER_HOURS", "6")),

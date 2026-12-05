@@ -108,7 +108,7 @@ Resources:
       Architectures:
         - x86_64
       MemorySize: 256
-      Timeout: 120
+      Timeout: 55
       Environment:
         Variables:
           MIN_PRICE: !Ref MinPrice
@@ -143,14 +143,14 @@ Resources:
         FiveMinutePoll:
           Type: ScheduleV2
           Properties:
-            Description: Poll 16-inch MacBook Pro deals every 5 minutes.
-            ScheduleExpression: rate(5 minutes)
+            Description: Poll 16-inch MacBook Pro deals every 1 minute.
+            ScheduleExpression: rate(1 minute)
             State: ENABLED
             FlexibleTimeWindow:
               Mode: 'OFF'
             RetryPolicy:
               MaximumRetryAttempts: 0
-              MaximumEventAgeInSeconds: 240
+              MaximumEventAgeInSeconds: 60
 
   TrackerLogGroup:
     Type: AWS::Logs::LogGroup

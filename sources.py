@@ -57,19 +57,15 @@ BH_URLS = tuple(
         "Apple 16 MacBook Pro M5 36GB",
     )
 )
-BESTBUY_URLS = tuple(
-    "https://www.bestbuy.com/site/searchpage.jsp?"
-    + urlencode(
-        {
-            "browsedCategory": "pcmcat247400050001",
-            "id": "pcat17071",
-            "qp": f"systemmemoryram_facet=RAM~{mem} gigabytes",
-            "st": "categoryid$pcmcat247400050001",
-            "intl": "nosplash",
-        }
-    )
-    for mem in (36, 48, 64)
+BESTBUY_URLS = (
+    "https://www.bestbuy.com/site/searchpage.jsp?st=MacBook+Pro+16+M4+48GB&intl=nosplash",
+    "https://www.bestbuy.com/site/searchpage.jsp?st=MacBook+Pro+16+M4+36GB&intl=nosplash",
+    "https://www.bestbuy.com/site/searchpage.jsp?st=MacBook+Pro+16+M4+Refurbished&intl=nosplash",
+    "https://www.bestbuy.com/site/searchpage.jsp?st=MacBook+Pro+16+M5+48GB&intl=nosplash",
+    "https://www.bestbuy.com/site/searchpage.jsp?st=MacBook+Pro+16+M5+Refurbished&intl=nosplash",
+    "https://www.bestbuy.com/site/searchpage.jsp?st=MacBook+Pro+16&qp=condition_facet%3DCondition~Open-Box&intl=nosplash",
 )
+BESTBUY_PRICEBLOCKS_URL = "https://www.bestbuy.com/api/3.0/priceBlocks?skus="
 MICROCENTER_URLS = (
     "https://www.microcenter.com/search/search_results.aspx?"
     "fq=Category%3ALaptops%2FNotebooks%7C618%2CBrand%3AApple&rpp=96&sortby=match",
@@ -565,9 +561,106 @@ def scrape_bh(html: str) -> list[Listing]:
     return list(found.values())
 
 
-def scrape_bestbuy_html(html: str) -> list[Listing]:
+def _bestbuy_ssr_condition(cond_type: str | None, title: str) -> str | None:
+    raw = (cond_type or "").strip().lower()
+    if raw == "new":
+        return "new"
+    if "excellent" in raw or "certified" in raw:
+        return "very_good_refurbished"
+    if raw and any(word in raw for word in ("good", "fair", "acceptable", "refurbished", "used")):
+        return "used_unspecified"
+    lower = title.lower()
+    if "refurbished excellent" in lower:
+        return "very_good_refurbished"
+    if "refurbished good" in lower or "refurbished fair" in lower:
+        return "used_unspecified"
+    return None
+
+
+def _parse_bestbuy_ssr(html: str) -> tuple[dict[str, dict[str, Any]], list[str]]:
     soup = BeautifulSoup(html, "html.parser")
+    by_sku: dict[str, dict[str, Any]] = {}
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            if node.get("__typename") == "Product" and node.get("skuId"):
+                sku = str(node["skuId"])
+                cur = by_sku.setdefault(sku, {})
+                for key, val in node.items():
+                    if val is None:
+                        continue
+                    if key not in cur or cur[key] is None:
+                        cur[key] = val
+                    elif isinstance(val, dict) and isinstance(cur.get(key), dict):
+                        cur[key].update({k2: v2 for k2, v2 in val.items() if v2 is not None})
+            for val in node.values():
+                walk(val)
+        elif isinstance(node, list):
+            for val in node:
+                walk(val)
+
+    for script in soup.select("script"):
+        txt = script.string or ""
+        if "ApolloSSRDataTransport" not in txt or "Product" not in txt:
+            continue
+        match = re.search(r"\.push\((\{.*\})\)\s*$", txt, re.S)
+        if not match:
+            continue
+        raw = re.sub(r":\s*undefined\b", ":null", match.group(1))
+        try:
+            walk(json.loads(raw))
+        except json.JSONDecodeError:
+            continue
+
+    card_skus: list[str] = []
+    for card in soup.select("li.product-list-item[data-product-id]"):
+        sku = str(card.get("data-product-id") or "").strip()
+        if sku and sku not in card_skus:
+            card_skus.append(sku)
+    return by_sku, card_skus
+
+
+def _listings_from_bestbuy_ssr(by_sku: dict[str, dict[str, Any]]) -> dict[str, Listing]:
     found: dict[str, Listing] = {}
+    for sku, prod in by_sku.items():
+        title = str((prod.get("name") or {}).get("short") or "").strip()
+        price_val = (prod.get("price") or {}).get("customerPrice")
+        if not title or price_val in (None, "") or "macbook" not in title.lower():
+            continue
+        try:
+            price = float(price_val)
+        except (TypeError, ValueError):
+            continue
+        url_obj = prod.get("url") or {}
+        raw_url = str(url_obj.get("pdp") or url_obj.get("skuSpecificUrl") or "").strip()
+        url = (
+            urljoin("https://www.bestbuy.com", raw_url)
+            if raw_url
+            else f"https://www.bestbuy.com/site/-/{sku}.p?skuId={sku}"
+        )
+        cond_type = str((prod.get("condition") or {}).get("type") or "")
+        cond = _bestbuy_ssr_condition(cond_type, title)
+        found[sku] = make_listing(
+            "bestbuy",
+            sku,
+            title,
+            url,
+            price,
+            text=f"{title} {cond_type}".strip(),
+            condition=cond,
+            in_stock=True,
+            retailer="Best Buy",
+        )
+    return found
+
+
+def scrape_bestbuy_html(html: str) -> list[Listing]:
+    by_sku, _ = _parse_bestbuy_ssr(html)
+    found = _listings_from_bestbuy_ssr(by_sku)
+    if found:
+        return list(found.values())
+
+    soup = BeautifulSoup(html, "html.parser")
     anchors = soup.select("a[href*='/product/'][href*='/sku/'], a[href*='/site/'][href*='.p']")
     for anchor in anchors:
         title = _title_for_anchor(anchor)
@@ -607,6 +700,58 @@ def scrape_bestbuy_html(html: str) -> list[Listing]:
             retailer="Best Buy",
         )
     return list(found.values())
+
+
+def scrape_bestbuy_priceblocks(
+    payload: str,
+    *,
+    ssr_by_sku: dict[str, dict[str, Any]] | None = None,
+) -> list[Listing]:
+    data = json.loads(payload)
+    if not isinstance(data, list):
+        return []
+    out: list[Listing] = []
+    ssr_meta = ssr_by_sku or {}
+    for entry in data:
+        sku_obj = (entry or {}).get("sku") or {}
+        if sku_obj.get("error"):
+            continue
+        button = sku_obj.get("buttonState") or {}
+        price_obj = sku_obj.get("price") or {}
+        price_domain = price_obj.get("priceDomain") or {}
+        sku = str(button.get("skuId") or price_domain.get("skuId") or "").strip()
+        title = str((sku_obj.get("names") or {}).get("short") or "").strip()
+        price_val = price_obj.get("currentPrice")
+        if not sku or not title or price_val in (None, "") or "macbook" not in title.lower():
+            continue
+        try:
+            price = float(price_val)
+        except (TypeError, ValueError):
+            continue
+
+        meta = ssr_meta.get(sku) or {}
+        meta_url = meta.get("url") or {}
+        raw_url = str(meta_url.get("pdp") or meta_url.get("skuSpecificUrl") or "").strip()
+        url = urljoin("https://www.bestbuy.com", raw_url) if raw_url else f"https://www.bestbuy.com/site/-/{sku}.p?skuId={sku}"
+        meta_cond_type = str((meta.get("condition") or {}).get("type") or "")
+        pb_cond = str(sku_obj.get("condition") or "").strip().lower()
+        cond = _bestbuy_ssr_condition(meta_cond_type or pb_cond, title)
+        btn_state = str(button.get("buttonState") or "").upper()
+        in_stock = btn_state != "SOLD_OUT"
+        out.append(
+            make_listing(
+                "bestbuy",
+                sku,
+                title,
+                url,
+                price,
+                text=f"{title} {meta_cond_type} {pb_cond}".strip(),
+                condition=cond,
+                in_stock=in_stock,
+                retailer="Best Buy",
+            )
+        )
+    return out
 
 
 def scrape_bestbuy_api(payload: str) -> list[Listing]:
@@ -990,22 +1135,61 @@ def scrape_all_sources(
     if settings.bestbuy_api_key or settings.enable_bestbuy_html:
 
         def _run_bestbuy() -> tuple[list[Listing], str | None]:
-            bb_items: list[Listing] = []
+            bb_items: dict[str, Listing] = {}
             bb_errs: list[str] = []
             if settings.bestbuy_api_key:
                 try:
-                    bb_items = _fetch_bestbuy_api(client, settings.bestbuy_api_key)
+                    for item in _fetch_bestbuy_api(client, settings.bestbuy_api_key):
+                        bb_items[item.key] = item
                 except Exception as exc:
                     bb_errs.append(str(exc))
             if not bb_items and settings.enable_bestbuy_html:
-                for url in BESTBUY_URLS:
-                    try:
-                        bb_items.extend(_fetch_with_profiles(client, url, scrape_bestbuy_html))
-                    except Exception as exc:
-                        bb_errs.append(str(exc))
+                ssr_by_sku: dict[str, dict[str, Any]] = {}
+                all_card_skus: list[str] = []
+
+                def _fetch_bb_page(url: str) -> tuple[list[Listing], dict[str, dict[str, Any]], list[str]]:
+                    html = client.get(url, profile="chrome")
+                    page_ssr, page_skus = _parse_bestbuy_ssr(html)
+                    page_items = list(_listings_from_bestbuy_ssr(page_ssr).values())
+                    if not page_items and not page_skus:
+                        page_items = scrape_bestbuy_html(html)
+                    return page_items, page_ssr, page_skus
+
+                with ThreadPoolExecutor(max_workers=min(4, len(BESTBUY_URLS))) as bb_pool:
+                    futs = [bb_pool.submit(_fetch_bb_page, u) for u in BESTBUY_URLS]
+                    for fut in as_completed(futs):
+                        try:
+                            page_items, page_ssr, page_skus = fut.result()
+                            _merge(bb_items, page_items)
+                            for sku, meta in page_ssr.items():
+                                cur = ssr_by_sku.setdefault(sku, {})
+                                for k2, v2 in meta.items():
+                                    if v2 is not None and (k2 not in cur or cur[k2] is None):
+                                        cur[k2] = v2
+                            for sku in page_skus:
+                                if sku not in all_card_skus:
+                                    all_card_skus.append(sku)
+                        except Exception as exc:
+                            bb_errs.append(str(exc))
+
+                priced_skus = {item.source_id for item in bb_items.values()}
+                missing_skus = [sku for sku in all_card_skus if sku not in priced_skus]
+                if missing_skus:
+                    chunks = [missing_skus[i : i + 20] for i in range(0, len(missing_skus), 20)]
+                    with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pb_pool:
+                        pb_futs = [
+                            pb_pool.submit(client.get, BESTBUY_PRICEBLOCKS_URL + ",".join(chunk), profile="chrome")
+                            for chunk in chunks
+                        ]
+                        for fut in as_completed(pb_futs):
+                            try:
+                                _merge(bb_items, scrape_bestbuy_priceblocks(fut.result(), ssr_by_sku=ssr_by_sku))
+                            except Exception as exc:
+                                bb_errs.append(str(exc))
+
             if bb_items:
                 LOG.info("bestbuy: parsed %d listings", len(bb_items))
-                return bb_items, None
+                return list(bb_items.values()), None
             return [], bb_errs[-1] if bb_errs else "parsed 0 listings"
 
         tasks.append(("bestbuy", _run_bestbuy))

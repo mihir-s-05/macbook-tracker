@@ -68,7 +68,7 @@ Parameters:
     AllowedValues: ['true', 'false', 'auto']
   EnableBestBuyHtml:
     Type: String
-    Default: 'false'
+    Default: 'true'
     AllowedValues: ['true', 'false', 'auto']
   EnableMicroCenter:
     Type: String

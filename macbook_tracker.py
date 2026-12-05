@@ -218,7 +218,7 @@ class Settings:
     ebay_client_secret: str = ""
     enable_appleinsider: bool = True
     enable_bh: bool = False
-    enable_bestbuy_html: bool = False
+    enable_bestbuy_html: bool = True
     enable_microcenter: bool = False
     enable_amazon: bool = False
     enable_adorama: bool = False
@@ -267,7 +267,7 @@ class Settings:
             ebay_client_secret=os.getenv("EBAY_CLIENT_SECRET", "").strip(),
             enable_appleinsider=_parse_bool_env("ENABLE_APPLEINSIDER", True),
             enable_bh=_parse_bool_env("ENABLE_BH", False),
-            enable_bestbuy_html=_parse_bool_env("ENABLE_BESTBUY_HTML", False),
+            enable_bestbuy_html=_parse_bool_env("ENABLE_BESTBUY_HTML", True),
             enable_microcenter=_parse_bool_env("ENABLE_MICROCENTER", False),
             enable_amazon=_parse_bool_env("ENABLE_AMAZON", False),
             enable_adorama=_parse_bool_env("ENABLE_ADORAMA", False),

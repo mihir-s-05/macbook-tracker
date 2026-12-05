@@ -8,6 +8,8 @@ from sources import (
     scrape_apple_refurb,
     scrape_appleinsider,
     scrape_bestbuy_api,
+    scrape_bestbuy_html,
+    scrape_bestbuy_priceblocks,
     scrape_ebay_api,
     scrape_owc,
     scrape_slickdeals_rss,
@@ -205,6 +207,94 @@ class TestSources(unittest.TestCase):
         matches = [x for x in ebay_items if is_target_match(x, self.settings)]
         self.assertEqual(len(matches), 1)
         self.assertEqual(matches[0].source_id, "v1|123|0")
+
+    def test_scrape_bestbuy_unofficial_ssr_and_priceblocks(self) -> None:
+        ssr_payload = {
+            "events": [
+                {
+                    "value": {
+                        "products": [
+                            {
+                                "__typename": "Product",
+                                "skuId": "12743523",
+                                "name": {
+                                    "short": "Apple - Refurbished Excellent - MacBook Pro 16-inch Laptop - Apple M4 Pro chip - 48GB Memory - 1TB SSD - Silver"
+                                },
+                                "condition": {"type": "refurbished excellent"},
+                                "price": {"customerPrice": 2449.0},
+                                "url": {"pdp": "https://www.bestbuy.com/product/mbp16/J4XRGZQKHQ"},
+                            },
+                            {
+                                "__typename": "Product",
+                                "skuId": "6611772",
+                                "name": {
+                                    "short": "Apple - Geek Squad Refurbished Good - MacBook Pro 16-inch Laptop - Apple M4 Pro chip - 48GB Memory - 1TB SSD"
+                                },
+                                "condition": {"type": "refurbished good"},
+                                "price": {"customerPrice": 2399.0},
+                                "url": {"pdp": "https://www.bestbuy.com/product/mbp16-good/ABC"},
+                            },
+                            {
+                                "__typename": "Product",
+                                "skuId": "6611773",
+                                "name": {
+                                    "short": "Apple - Geek Squad Refurbished Good - MacBook Pro 16-inch Laptop - Apple M4 Max chip - 36GB Memory - 1TB SSD"
+                                },
+                                "condition": {"type": "refurbished good"},
+                            },
+                        ]
+                    }
+                }
+            ]
+        }
+        html = (
+            "<script>(window[Symbol.for(\"ApolloSSRDataTransport\")] ??= []).push("
+            + json.dumps(ssr_payload)
+            + ")</script>"
+        )
+        ssr_items = scrape_bestbuy_html(html)
+        self.assertEqual(len(ssr_items), 2)
+        ssr_matches = [x for x in ssr_items if is_target_match(x, self.settings)]
+        self.assertEqual(len(ssr_matches), 1)
+        self.assertEqual(ssr_matches[0].source_id, "12743523")
+
+        pb_payload = json.dumps(
+            [
+                {
+                    "sku": {
+                        "buttonState": {"buttonState": "ADD_TO_CART", "skuId": "6602756"},
+                        "condition": "new",
+                        "names": {
+                            "short": "Apple - MacBook Pro 16-inch Laptop - Apple M4 Pro chip - 48GB Memory - 1TB SSD - Space Black"
+                        },
+                        "price": {"currentPrice": 2499.0},
+                    }
+                },
+                {
+                    "sku": {
+                        "buttonState": {"buttonState": "ADD_TO_CART", "skuId": "6611773"},
+                        "condition": "refurbished",
+                        "names": {
+                            "short": "Apple - Refurbished MacBook Pro 16-inch Apple M4 Max chip - 36GB Memory - 1TB SSD - Space Black"
+                        },
+                        "price": {"currentPrice": 2399.0},
+                    }
+                },
+            ]
+        )
+        pb_items = scrape_bestbuy_priceblocks(
+            pb_payload,
+            ssr_by_sku={
+                "6611773": {
+                    "condition": {"type": "refurbished good"},
+                    "url": {"pdp": "https://www.bestbuy.com/product/mbp16-good/DEF"},
+                }
+            },
+        )
+        self.assertEqual(len(pb_items), 2)
+        pb_matches = [x for x in pb_items if is_target_match(x, self.settings)]
+        self.assertEqual(len(pb_matches), 1)
+        self.assertEqual(pb_matches[0].source_id, "6602756")
 
 
 if __name__ == "__main__":

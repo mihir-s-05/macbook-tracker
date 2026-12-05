@@ -57,6 +57,11 @@ Parameters:
     Default: ''
     NoEcho: true
     Description: Optional eBay Browse API Client Secret.
+  EnableAppleInsider:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false', 'auto']
+    Description: Opt-in AppleInsider Price Guide (AWS egress often gets HTTP 403).
   EnableBH:
     Type: String
     Default: 'false'
@@ -121,6 +126,7 @@ Resources:
           BESTBUY_API_KEY: !Ref BestBuyApiKey
           EBAY_CLIENT_ID: !Ref EbayClientId
           EBAY_CLIENT_SECRET: !Ref EbayClientSecret
+          ENABLE_APPLEINSIDER: !Ref EnableAppleInsider
           ENABLE_BH: !Ref EnableBH
           ENABLE_BESTBUY_HTML: !Ref EnableBestBuyHtml
           ENABLE_MICROCENTER: !Ref EnableMicroCenter

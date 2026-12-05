@@ -929,11 +929,12 @@ def scrape_all_sources(
         (APPLE_REFURB_URL,),
         lambda u: scrape_apple_refurb(client.get(u)),
     )
-    run_multi(
-        "appleinsider",
-        APPLEINSIDER_URLS,
-        lambda u: scrape_appleinsider(client.get(u), page_url=u),
-    )
+    if settings.enable_appleinsider:
+        run_multi(
+            "appleinsider",
+            APPLEINSIDER_URLS,
+            lambda u: scrape_appleinsider(client.get(u), page_url=u),
+        )
     run_multi(
         "owc",
         OWC_URLS,

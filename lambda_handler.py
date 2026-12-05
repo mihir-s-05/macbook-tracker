@@ -63,6 +63,7 @@ def run_lambda_cycle(
     disabled_sources = [
         name
         for name, enabled in (
+            ("appleinsider", settings.enable_appleinsider),
             ("bh", settings.enable_bh),
             ("bestbuy", bool(settings.bestbuy_api_key or settings.enable_bestbuy_html)),
             ("microcenter", settings.enable_microcenter),

@@ -216,6 +216,7 @@ class Settings:
     bestbuy_api_key: str = ""
     ebay_client_id: str = ""
     ebay_client_secret: str = ""
+    enable_appleinsider: bool = True
     enable_bh: bool = False
     enable_bestbuy_html: bool = False
     enable_microcenter: bool = False
@@ -264,6 +265,7 @@ class Settings:
             bestbuy_api_key=os.getenv("BESTBUY_API_KEY", "").strip(),
             ebay_client_id=os.getenv("EBAY_CLIENT_ID", "").strip(),
             ebay_client_secret=os.getenv("EBAY_CLIENT_SECRET", "").strip(),
+            enable_appleinsider=_parse_bool_env("ENABLE_APPLEINSIDER", True),
             enable_bh=_parse_bool_env("ENABLE_BH", False),
             enable_bestbuy_html=_parse_bool_env("ENABLE_BESTBUY_HTML", False),
             enable_microcenter=_parse_bool_env("ENABLE_MICROCENTER", False),

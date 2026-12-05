@@ -1,0 +1,9 @@
+services:
+  macbook-tracker:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/data
+    environment:
+      STATE_PATH: /data/state.json

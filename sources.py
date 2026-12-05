@@ -1,0 +1,1009 @@
+from __future__ import annotations
+
+import base64
+import email.utils
+import json
+import logging
+import random
+import re
+import time
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable
+from urllib.parse import quote_plus, urlencode, urljoin
+
+from bs4 import BeautifulSoup
+
+from macbook_tracker import (
+    MONEY_RE,
+    Client,
+    Listing,
+    Settings,
+    classify_condition,
+    make_listing,
+    normalize_text,
+    parse_capacity,
+    parse_memory,
+    parse_price,
+    parse_specs,
+    stable_id,
+)
+
+LOG = logging.getLogger("macbook-tracker.sources")
+
+APPLE_REFURB_URL = "https://www.apple.com/shop/refurbished/mac/macbook-pro"
+APPLEINSIDER_URLS = (
+    "https://prices.appleinsider.com/macbook-pro-16-inch-m5-pro",
+    "https://prices.appleinsider.com/macbook-pro-16-inch-proled-xdr-m5-pro",
+)
+OWC_URLS = (
+    "https://eshop.macsales.com/configure-my-mac/apple-macbook-pro-m4-series-16-inch-late-2024?sku=UARE1IS4X1X1XXB",
+    "https://eshop.macsales.com/configure-my-mac/apple-16-inch-macbook-pro-m5-series-early-2026?sku=UARF1IS6X1X1XXB",
+)
+ABT_URLS = tuple(
+    f"https://www.abt.com/resources/pages/search.php?keywords={quote_plus(term)}"
+    for term in ("MacBook Pro 16 M4", "MacBook Pro 16 M5")
+)
+SLICKDEALS_RSS_URLS = (
+    "https://slickdeals.net/newsearch.php?q=macbook+pro+16&searcharea=deals&searchin=first&rss=1",
+)
+BH_URLS = tuple(
+    f"https://www.bhphotovideo.com/c/search?q={quote_plus(term)}&sts=ma"
+    for term in (
+        "Apple 16 MacBook Pro M4 48GB",
+        "Apple 16 MacBook Pro M4 36GB",
+        "Apple 16 MacBook Pro M5 48GB",
+        "Apple 16 MacBook Pro M5 36GB",
+    )
+)
+BESTBUY_URLS = tuple(
+    "https://www.bestbuy.com/site/searchpage.jsp?"
+    + urlencode(
+        {
+            "browsedCategory": "pcmcat247400050001",
+            "id": "pcat17071",
+            "qp": f"systemmemoryram_facet=RAM~{mem} gigabytes",
+            "st": "categoryid$pcmcat247400050001",
+            "intl": "nosplash",
+        }
+    )
+    for mem in (36, 48, 64)
+)
+MICROCENTER_URLS = (
+    "https://www.microcenter.com/search/search_results.aspx?"
+    "fq=Category%3ALaptops%2FNotebooks%7C618%2CBrand%3AApple&rpp=96&sortby=match",
+)
+AMAZON_URLS = tuple(
+    f"https://www.amazon.com/s?k={quote_plus(term)}&language=en_US"
+    for term in (
+        "Apple 16 MacBook Pro M4 48GB",
+        "Apple 16 MacBook Pro M4 Max 36GB",
+        "Apple 16 MacBook Pro M5",
+    )
+)
+ADORAMA_URLS = tuple(
+    f"https://www.adorama.com/l/?searchinfo={quote_plus(term)}"
+    for term in ("MacBook Pro 16 M4", "MacBook Pro 16 M5")
+)
+
+_OUT_RE = re.compile(
+    r"sold out|out of stock|temporarily unavailable|discontinued|no longer available|call for availability",
+    re.I,
+)
+_EXPIRED_RE = re.compile(r"\b(?:expired|dead deal)\b", re.I)
+
+_EBAY_TOKEN_CACHE: dict[str, Any] = {"token": "", "expires_at": 0.0}
+
+
+def _first_money(text: str, *, min_candidate: float = 500.0) -> float | None:
+    for match in MONEY_RE.finditer(text):
+        value = float(match.group(1).replace(",", ""))
+        if value >= min_candidate:
+            return value
+    return None
+
+
+def _money_after_label(text: str, labels: tuple[str, ...]) -> float | None:
+    for label in labels:
+        match = re.search(
+            rf"{re.escape(label)}\s*:?[\s\u00a0]*\$\s*([0-9]{{1,3}}(?:,[0-9]{{3}})*(?:\.\d{{2}})?)",
+            text,
+            re.I,
+        )
+        if match:
+            return float(match.group(1).replace(",", ""))
+    return None
+
+
+def _closest_price_container(node: Any) -> Any | None:
+    for _ in range(8):
+        node = getattr(node, "parent", None)
+        if node is None:
+            return None
+        text = node.get_text(" ", strip=True)
+        if "$" in text and len(text) < 8000:
+            return node
+    return None
+
+
+def _selected_price(card: Any, selectors: tuple[str, ...]) -> float | None:
+    for selector in selectors:
+        if el := card.select_one(selector):
+            if price := parse_price(el.get_text(" ", strip=True)):
+                return price
+    return parse_price(card.get_text(" ", strip=True))
+
+
+def _structured_price(card: Any) -> float | None:
+    for selector in (
+        "[itemprop='price']",
+        "meta[itemprop='price']",
+        "[data-testid*='price']",
+        "[data-price]",
+        ".product-price",
+        ".sale-price",
+        ".price-current",
+    ):
+        el = card.select_one(selector)
+        if el is None:
+            continue
+        raw = el.get("content") or el.get("data-price") or el.get_text(" ", strip=True)
+        match = re.search(r"([0-9]{1,3}(?:,[0-9]{3})*(?:\.\d{2})?)", str(raw))
+        if match:
+            val = float(match.group(1).replace(",", ""))
+            if val >= 500:
+                return val
+    return None
+
+
+def _title_for_anchor(anchor: Any) -> str:
+    title = anchor.get_text(" ", strip=True)
+    if "macbook" in title.lower():
+        return title
+    heading = anchor.find_parent(["h1", "h2", "h3", "h4"])
+    if heading:
+        candidate = heading.get_text(" ", strip=True)
+        if "macbook" in candidate.lower():
+            return candidate
+    parent = anchor.parent
+    if parent:
+        candidate = parent.get_text(" ", strip=True)
+        if "macbook" in candidate.lower() and len(candidate) < 1000:
+            return candidate
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# 1. Apple Certified Refurbished
+# ---------------------------------------------------------------------------
+
+
+def scrape_apple_refurb(html: str) -> list[Listing]:
+    match = re.search(
+        r"window\.REFURB_GRID_BOOTSTRAP\s*=\s*({[\s\S]*?})\s*;?\s*</script>",
+        html,
+    )
+    if match:
+        try:
+            data = json.loads(match.group(1))
+            out: list[Listing] = []
+            for tile in data.get("tiles", []):
+                dims = tile.get("filters", {}).get("dimensions", {}) or {}
+                title = tile.get("title", "")
+                path = tile.get("productDetailsUrl", "")
+                raw_price = tile.get("price", {}).get("currentPrice", {}).get("raw_amount", "")
+                price = float(re.sub(r"[^0-9.]", "", str(raw_price)) or 0)
+                if not title or not path or not price:
+                    continue
+
+                _, _, chip, parsed_model, parsed_disp = parse_specs(title)
+                model = {
+                    "macbookair": "MacBook Air",
+                    "macbookpro": "MacBook Pro",
+                }.get(str(dims.get("refurbClearModel", "")).lower(), parsed_model)
+                screen_dim = str(dims.get("dimensionScreensize", "")).lower()
+                disp_match = re.match(r"(\d{2})(?:\.(\d))?inch", screen_dim)
+                display = (
+                    float(f"{disp_match.group(1)}.{disp_match.group(2) or 0}")
+                    if disp_match
+                    else parsed_disp
+                )
+                out.append(
+                    make_listing(
+                        "apple_refurb",
+                        str(tile.get("partNumber") or stable_id(path)),
+                        title,
+                        urljoin("https://www.apple.com", path),
+                        price,
+                        condition="apple_certified_refurbished",
+                        memory=parse_memory(dims.get("tsMemorySize")),
+                        storage=parse_capacity(dims.get("dimensionCapacity")),
+                        chip=chip,
+                        model=model,
+                        display_inches=display,
+                        retailer="Apple Refurbished",
+                    )
+                )
+            if out:
+                return out
+        except (json.JSONDecodeError, TypeError, ValueError, AttributeError):
+            pass
+
+    soup = BeautifulSoup(html, "html.parser")
+    out = []
+    for card in soup.select(".rf-refurb-category-grid-no-js li"):
+        anchor = card.select_one("h3 a")
+        price_el = card.select_one(".as-price-currentprice, .as-producttile-currentprice")
+        if anchor and price_el and (price := parse_price(price_el.get_text(" ", strip=True))):
+            href = str(anchor.get("href") or "")
+            out.append(
+                make_listing(
+                    "apple_refurb",
+                    stable_id(href),
+                    anchor.get_text(" ", strip=True),
+                    urljoin("https://www.apple.com", href),
+                    price,
+                    text=card.get_text(" ", strip=True),
+                    condition="apple_certified_refurbished",
+                    retailer="Apple Refurbished",
+                )
+            )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 2. AppleInsider Price Guide (Apple, Expercom, Amazon, B&H, Adorama)
+# ---------------------------------------------------------------------------
+
+
+def scrape_appleinsider(html: str, page_url: str = "") -> list[Listing]:
+    soup = BeautifulSoup(html, "html.parser")
+    out: dict[str, Listing] = {}
+    ignored_cols = {"configurations", "best price", "apple", "discount", "price alert", ""}
+
+    for table in soup.select("table"):
+        rows = table.select("tr")
+        if len(rows) < 2:
+            continue
+        headers = [normalize_text(cell.get_text(" ", strip=True)) for cell in rows[0].select("th,td")]
+        if not headers or "configurations" not in headers[0].lower():
+            continue
+
+        for row in rows[1:]:
+            cells = row.select("td")
+            if len(cells) < 3:
+                continue
+            config_text = normalize_text(cells[0].get_text(" ", strip=True))
+            if not config_text:
+                continue
+
+            full_spec_text = f'16-inch MacBook Pro {config_text}'
+            memory, storage, chip, model, display = parse_specs(full_spec_text)
+            if not chip:
+                continue
+
+            for idx, cell in enumerate(cells[1:], start=1):
+                if idx >= len(headers):
+                    break
+                retailer_name = headers[idx]
+                if retailer_name.lower() in ignored_cols:
+                    continue
+                cell_text = normalize_text(cell.get_text(" ", strip=True))
+                lower = cell_text.lower()
+                if not cell_text or lower in {"n/a", "place order", "-"}:
+                    continue
+                if "sold out" in lower or "out of stock" in lower or "unavailable" in lower:
+                    continue
+                price = _first_money(cell_text)
+                if price is None:
+                    continue
+                anchor = cell.select_one("a[href]")
+                if anchor is None:
+                    continue
+                url = urljoin("https://prices.appleinsider.com", str(anchor.get("href")))
+                sid = stable_id(f"{page_url}|{config_text}|{retailer_name}")
+                item = make_listing(
+                    "appleinsider",
+                    sid,
+                    f'Apple 16-inch MacBook Pro ({config_text})',
+                    url,
+                    price,
+                    text=full_spec_text,
+                    condition="new",
+                    in_stock=True,
+                    buy_now=True,
+                    memory=memory,
+                    storage=storage,
+                    chip=chip,
+                    model="MacBook Pro",
+                    display_inches=display or 16.0,
+                    retailer=retailer_name,
+                )
+                if sid not in out or item.price < out[sid].price:
+                    out[sid] = item
+
+    return list(out.values())
+
+
+# ---------------------------------------------------------------------------
+# 3. OWC / MacSales (Used, Excellent / Premium Condition)
+# ---------------------------------------------------------------------------
+
+
+def _extract_owc_json(html: str) -> dict[str, Any] | None:
+    pos = html.find('"familyUrlStub"')
+    if pos < 0:
+        return None
+    line_start = html.rfind("\n", 0, pos) + 1
+    brace = html.find("{", line_start)
+    if brace < 0 or brace > pos:
+        brace = html.rfind("{", 0, pos)
+    if brace < 0:
+        return None
+    try:
+        data, _ = json.JSONDecoder().raw_decode(html[brace:])
+        return data if isinstance(data, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+def scrape_owc(html: str, page_url: str = "") -> list[Listing]:
+    data = _extract_owc_json(html)
+    if not data:
+        return []
+
+    headline = normalize_text(str(data.get("machineHeadline") or ""))
+    systems = data.get("systems") or []
+    if not systems:
+        return []
+
+    base_url = page_url.split("?")[0] if page_url else (
+        str(systems[0].get("URL") or "").split("?")[0]
+        or "https://eshop.macsales.com/configure-my-mac/macbook-pro"
+    )
+    out: dict[str, Listing] = {}
+
+    for sys_obj in systems:
+        base_price = float(
+            (sys_obj.get("price") or {}).get("value") or data.get("startingAt") or 0
+        )
+        base_grade = str(sys_obj.get("gradeInfo") or "")
+        base_sku = str(sys_obj.get("systemItemNumber") or "")
+        base_in_stock = bool(sys_obj.get("purchasable", True)) and not bool(data.get("soldout", False))
+
+        if base_sku and base_price > 0:
+            base_details = " ".join(str(x) for x in (sys_obj.get("systemDetails") or []))
+            base_text = f"{headline} {base_grade} {base_details}"
+            out[base_sku] = make_listing(
+                "owc",
+                base_sku,
+                f"{headline} ({base_grade})" if base_grade else headline,
+                f"{base_url}?sku={base_sku}",
+                base_price,
+                text=base_text,
+                in_stock=base_in_stock,
+                retailer="OWC",
+            )
+
+        for opt_group in sys_obj.get("options") or []:
+            group_label = str(opt_group.get("optionGroupLabel") or "")
+            if group_label.startswith(("Add ", "Expand ", "Warranty")):
+                continue
+            for val in opt_group.get("optionValues") or []:
+                sku = str(val.get("itemNumber") or "").strip()
+                if not sku or not sku.upper().startswith("UA"):
+                    continue
+                if bool(val.get("disabled", False)):
+                    continue
+
+                diff = float(val.get("priceDiff") or 0)
+                op = str(val.get("priceOperator") or "+").strip()
+                price = base_price - diff if op == "-" else base_price + diff
+                if price <= 0:
+                    continue
+
+                label = normalize_text(str(val.get("label") or ""))
+                also = normalize_text(str(val.get("alsoChanges") or ""))
+                avail_label = normalize_text(
+                    str((val.get("availability") or {}).get("label") or "")
+                )
+                if _OUT_RE.search(avail_label):
+                    continue
+
+                combined = f"{headline} | {label} | {also} | {base_grade}"
+                cond_source = f"{label} {also}"
+                cond = classify_condition(
+                    cond_source if any(w in cond_source.lower() for w in ("used", "refurb", "premium", "excellent", "good", "fair")) else base_grade
+                )
+                title = f"{headline} — {label}" + (f" ({also})" if also else "")
+                item = make_listing(
+                    "owc",
+                    sku,
+                    title,
+                    f"{base_url}?sku={sku}",
+                    price,
+                    text=combined,
+                    condition=cond,
+                    in_stock=True,
+                    retailer="OWC",
+                )
+                if sku not in out or item.price < out[sku].price:
+                    out[sku] = item
+
+    return list(out.values())
+
+
+# ---------------------------------------------------------------------------
+# 4. Abt Electronics
+# ---------------------------------------------------------------------------
+
+
+def scrape_abt(html: str) -> list[Listing]:
+    soup = BeautifulSoup(html, "html.parser")
+    found: dict[str, Listing] = {}
+    for anchor in soup.select("a[href*='/p/']"):
+        href = str(anchor.get("href") or "")
+        if not href:
+            continue
+        title = _title_for_anchor(anchor)
+        if "macbook" not in title.lower():
+            continue
+        card = _closest_price_container(anchor)
+        if card is None:
+            continue
+        text = card.get_text(" ", strip=True)
+        price = _money_after_label(text, ("Your Price", "Sale Price", "Price")) or _structured_price(card)
+        if price is None:
+            continue
+        url = urljoin("https://www.abt.com", href)
+        sid = stable_id(url.split("?")[0])
+        found[sid] = make_listing(
+            "abt",
+            sid,
+            title,
+            url,
+            price,
+            text=text,
+            condition="new",
+            in_stock=not bool(_OUT_RE.search(text)),
+            retailer="Abt Electronics",
+        )
+    return list(found.values())
+
+
+# ---------------------------------------------------------------------------
+# 5. Slickdeals RSS (aggregates Amazon, Best Buy, B&H, Costco, Walmart, Woot)
+# ---------------------------------------------------------------------------
+
+
+def scrape_slickdeals_rss(xml_text: str, *, max_age_days: int = 7) -> list[Listing]:
+    root = ET.fromstring(xml_text)
+    out: dict[str, Listing] = {}
+    now = datetime.now(timezone.utc)
+
+    for item in root.findall(".//item"):
+        title = normalize_text(item.findtext("title") or "")
+        link = (item.findtext("link") or "").strip()
+        guid = (item.findtext("guid") or link).strip()
+        desc_html = item.findtext("description") or ""
+        desc = normalize_text(BeautifulSoup(desc_html, "html.parser").get_text(" ", strip=True))
+        pub_raw = (item.findtext("pubDate") or "").strip()
+
+        if not title or not link:
+            continue
+        if pub_raw:
+            try:
+                pub_dt = email.utils.parsedate_to_datetime(pub_raw)
+                if pub_dt.tzinfo is None:
+                    pub_dt = pub_dt.replace(tzinfo=timezone.utc)
+                if now - pub_dt > timedelta(days=max_age_days):
+                    continue
+            except (TypeError, ValueError):
+                pass
+
+        combined = f"{title} {desc}"
+        if _EXPIRED_RE.search(combined) or _OUT_RE.search(title):
+            continue
+
+        price = parse_price(title, min_candidate=500.0) or parse_price(desc, min_candidate=500.0)
+        if price is None:
+            continue
+
+        sid = stable_id(guid)
+        out[sid] = make_listing(
+            "slickdeals",
+            sid,
+            title,
+            link,
+            price,
+            text=combined,
+            in_stock=True,
+            retailer="Slickdeals",
+        )
+    return list(out.values())
+
+
+# ---------------------------------------------------------------------------
+# 6. B&H Photo / Best Buy / Micro Center / Amazon / Adorama
+# ---------------------------------------------------------------------------
+
+
+def scrape_bh(html: str) -> list[Listing]:
+    soup = BeautifulSoup(html, "html.parser")
+    found: dict[str, Listing] = {}
+    for anchor in soup.select('a[href*="/c/product/"]'):
+        title = _title_for_anchor(anchor)
+        if "macbook" not in title.lower():
+            continue
+        card = _closest_price_container(anchor)
+        if card is None:
+            continue
+        text = card.get_text(" ", strip=True)
+        price = _selected_price(
+            card,
+            (
+                "[data-selenium='uppedDecimalPriceFirst']",
+                "[data-selenium='pricingPrice']",
+                "[data-testid='price']",
+            ),
+        )
+        if price is None:
+            continue
+        url = urljoin("https://www.bhphotovideo.com", str(anchor.get("href") or ""))
+        sid = stable_id(url.split("?")[0])
+        found[sid] = make_listing(
+            "bh",
+            sid,
+            title,
+            url,
+            price,
+            text=text,
+            in_stock=not bool(_OUT_RE.search(text)),
+            retailer="B&H Photo",
+        )
+    return list(found.values())
+
+
+def scrape_bestbuy_html(html: str) -> list[Listing]:
+    soup = BeautifulSoup(html, "html.parser")
+    found: dict[str, Listing] = {}
+    anchors = soup.select("a[href*='/product/'][href*='/sku/'], a[href*='/site/'][href*='.p']")
+    for anchor in anchors:
+        title = _title_for_anchor(anchor)
+        if "macbook" not in title.lower():
+            continue
+        card = _closest_price_container(anchor)
+        if card is None:
+            continue
+        text = card.get_text(" ", strip=True)
+        price: float | None = None
+        for selector in (
+            "[data-testid='price-block-customer-price']",
+            "[data-testid='customer-price']",
+            "[data-testid*='customer-price']",
+            ".priceView-customer-price",
+        ):
+            el = card.select_one(selector)
+            if el and (cand := _first_money(el.get_text(" ", strip=True))):
+                price = cand
+                break
+        if price is None:
+            price = _first_money(text)
+        if price is None:
+            continue
+
+        url = urljoin("https://www.bestbuy.com", str(anchor.get("href") or ""))
+        sku_match = re.search(r"(?:/sku/|skuId=)(\d+)", url)
+        sid = sku_match.group(1) if sku_match else stable_id(url.split("?")[0])
+        found[sid] = make_listing(
+            "bestbuy",
+            sid,
+            title,
+            url,
+            price,
+            text=text,
+            in_stock=not bool(re.search(r"sold out|unavailable", text, re.I)),
+            retailer="Best Buy",
+        )
+    return list(found.values())
+
+
+def scrape_bestbuy_api(payload: str) -> list[Listing]:
+    data = json.loads(payload)
+    out: list[Listing] = []
+    for prod in data.get("products", []):
+        title = str(prod.get("name") or "").strip()
+        sku = str(prod.get("sku") or "").strip()
+        price = prod.get("salePrice")
+        if not title or not sku or price in (None, "") or "macbook" not in title.lower():
+            continue
+        out.append(
+            make_listing(
+                "bestbuy",
+                sku,
+                title,
+                f"https://www.bestbuy.com/site/-/{sku}.p?skuId={sku}",
+                float(price),
+                text=title,
+                in_stock=bool(prod.get("onlineAvailability", True)),
+                retailer="Best Buy",
+            )
+        )
+    return out
+
+
+def scrape_microcenter(html: str) -> list[Listing]:
+    soup = BeautifulSoup(html, "html.parser")
+    found: dict[str, Listing] = {}
+    for anchor in soup.select("a[href*='/product/']"):
+        title = _title_for_anchor(anchor)
+        if "macbook" not in title.lower():
+            continue
+        card = _closest_price_container(anchor)
+        if card is None:
+            continue
+        text = card.get_text(" ", strip=True)
+        price = _money_after_label(
+            text, ("Our price", "Today's price", "Todays price", "Sale Price")
+        ) or _structured_price(card)
+        if price is None:
+            continue
+        url = urljoin("https://www.microcenter.com", str(anchor.get("href") or ""))
+        sid = stable_id(url.split("?")[0])
+        found[sid] = make_listing(
+            "microcenter",
+            sid,
+            title,
+            url,
+            price,
+            text=text,
+            in_stock=not bool(_OUT_RE.search(text)),
+            retailer="Micro Center",
+        )
+    return list(found.values())
+
+
+def scrape_amazon(html: str) -> list[Listing]:
+    soup = BeautifulSoup(html, "html.parser")
+    out: list[Listing] = []
+    for card in soup.select('div[data-component-type="s-search-result"][data-asin]'):
+        asin = str(card.get("data-asin") or "").strip()
+        h2 = card.select_one("h2")
+        anchor = card.select_one("h2 a")
+        price_el = card.select_one(".a-price .a-offscreen")
+        if not asin or not h2 or not anchor or not price_el:
+            continue
+        title = h2.get_text(" ", strip=True)
+        price = parse_price(price_el.get_text(" ", strip=True))
+        if "macbook" in title.lower() and price:
+            out.append(
+                make_listing(
+                    "amazon",
+                    asin,
+                    title,
+                    urljoin("https://www.amazon.com", str(anchor.get("href") or "")),
+                    price,
+                    text=card.get_text(" ", strip=True),
+                    retailer="Amazon",
+                )
+            )
+    return out
+
+
+def scrape_adorama(html: str) -> list[Listing]:
+    soup = BeautifulSoup(html, "html.parser")
+    found: dict[str, Listing] = {}
+    for anchor in soup.select("a[href*='/p/']"):
+        href = str(anchor.get("href") or "")
+        if not href or "/used-" in href.lower() or href.lower().startswith("/used"):
+            continue
+        title = _title_for_anchor(anchor)
+        if "macbook" not in title.lower():
+            continue
+        card = _closest_price_container(anchor)
+        if card is None:
+            continue
+        text = card.get_text(" ", strip=True)
+        price = _money_after_label(text, ("Our Price", "Sale Price", "Price")) or _structured_price(card)
+        if price is None:
+            continue
+        url = urljoin("https://www.adorama.com", href)
+        sid = stable_id(url.split("?")[0])
+        found[sid] = make_listing(
+            "adorama",
+            sid,
+            title,
+            url,
+            price,
+            text=text,
+            in_stock=not bool(_OUT_RE.search(text)),
+            retailer="Adorama",
+        )
+    return list(found.values())
+
+
+# ---------------------------------------------------------------------------
+# 7. Official eBay Browse API (optional EBAY_CLIENT_ID + EBAY_CLIENT_SECRET)
+# ---------------------------------------------------------------------------
+
+
+def scrape_ebay_api(payload: str) -> list[Listing]:
+    data = json.loads(payload)
+    out: list[Listing] = []
+    cond_map = {
+        "1000": "new",
+        "2000": "very_good_refurbished",
+        "2010": "very_good_refurbished",
+        "2020": "very_good_refurbished",
+    }
+    for item in data.get("itemSummaries", []):
+        title = str(item.get("title") or "").strip()
+        item_id = str(item.get("itemId") or "").strip()
+        url = str(item.get("itemWebUrl") or "").strip()
+        price_obj = item.get("price") or {}
+        if price_obj.get("currency") != "USD":
+            continue
+        try:
+            price = float(price_obj["value"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        shipping = item.get("shippingOptions") or []
+        if shipping:
+            ship_cost = (shipping[0].get("shippingCost") or {}).get("value")
+            if ship_cost is not None:
+                try:
+                    price += float(ship_cost)
+                except (TypeError, ValueError):
+                    pass
+
+        buying_opts = set(item.get("buyingOptions") or [])
+        buy_now = "FIXED_PRICE" in buying_opts
+        cond_id = str(item.get("conditionId") or "")
+        cond = cond_map.get(cond_id) or classify_condition(
+            f"{item.get('condition', '')} {title}"
+        )
+        if not title or not item_id or not url:
+            continue
+        out.append(
+            make_listing(
+                "ebay",
+                item_id,
+                title,
+                url,
+                price,
+                text=f"{title} {item.get('condition', '')}",
+                condition=cond,
+                in_stock=True,
+                buy_now=buy_now,
+                retailer="eBay",
+            )
+        )
+    return out
+
+
+def _get_ebay_token(client: Client, client_id: str, client_secret: str) -> str:
+    now = time.time()
+    if _EBAY_TOKEN_CACHE["token"] and now < float(_EBAY_TOKEN_CACHE["expires_at"]) - 60:
+        return str(_EBAY_TOKEN_CACHE["token"])
+
+    creds = base64.b64encode(f"{client_id}:{client_secret}".encode("utf-8")).decode("ascii")
+    status, body = client.post(
+        "https://api.ebay.com/identity/v1/oauth2/token",
+        data={
+            "grant_type": "client_credentials",
+            "scope": "https://api.ebay.com/oauth/api_scope",
+        },
+        headers={
+            "Authorization": f"Basic {creds}",
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+    )
+    if status >= 400:
+        raise RuntimeError(f"eBay OAuth HTTP {status}")
+    tok = json.loads(body)
+    access_token = str(tok["access_token"])
+    _EBAY_TOKEN_CACHE["token"] = access_token
+    _EBAY_TOKEN_CACHE["expires_at"] = now + float(tok.get("expires_in", 7200))
+    return access_token
+
+
+def fetch_ebay_api(client: Client, settings: Settings) -> list[Listing]:
+    token = _get_ebay_token(client, settings.ebay_client_id, settings.ebay_client_secret)
+    found: dict[str, Listing] = {}
+    lo = int(settings.min_price)
+    hi = int(settings.max_price)
+    filter_expr = (
+        f"buyingOptions:{{FIXED_PRICE}},price:[{lo}..{hi}],priceCurrency:USD,"
+        "conditionIds:{1000|2000|2010|2020}"
+    )
+    for query in ("MacBook Pro 16 M4", "MacBook Pro 16 M5"):
+        params = urlencode(
+            {
+                "q": query,
+                "category_ids": "111422",
+                "filter": filter_expr,
+                "limit": "50",
+            }
+        )
+        raw = client.get(
+            f"https://api.ebay.com/buy/browse/v1/item_summary/search?{params}",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        )
+        for item in scrape_ebay_api(raw):
+            if item.source_id not in found or item.price < found[item.source_id].price:
+                found[item.source_id] = item
+    return list(found.values())
+
+
+# ---------------------------------------------------------------------------
+# Orchestration
+# ---------------------------------------------------------------------------
+
+
+def _fetch_bestbuy_api(client: Client, api_key: str) -> list[Listing]:
+    url = (
+        "https://api.bestbuy.com/v1/products(search=MacBook%20Pro%2016&manufacturer=Apple&active=true)?"
+        + urlencode(
+            {
+                "format": "json",
+                "show": "sku,name,salePrice,onlineAvailability",
+                "sort": "salePrice.asc",
+                "pageSize": "100",
+                "apiKey": api_key,
+            }
+        )
+    )
+    # Never include url in error messages so the API key stays out of logs.
+    try:
+        raw = client.get(url, headers={"Accept": "application/json"})
+    except Exception as exc:
+        raise RuntimeError(str(exc).split("?")[0]) from exc
+    items = scrape_bestbuy_api(raw)
+    if not items:
+        raise RuntimeError("Best Buy Products API returned 0 listings")
+    return items
+
+
+def _fetch_with_profiles(
+    client: Client,
+    url: str,
+    parser: Callable[[str], list[Listing]],
+    profiles: tuple[str, ...] = ("chrome", "safari"),
+) -> list[Listing]:
+    failures: list[str] = []
+    for profile in profiles:
+        try:
+            html = client.get(url, profile=profile)
+            items = parser(html)
+            if items:
+                return items
+            failures.append(f"{profile}: parsed 0 listings")
+        except Exception as exc:
+            failures.append(f"{profile}: {exc}")
+    raise RuntimeError("; ".join(failures))
+
+
+def _merge(found: dict[str, Listing], items: list[Listing]) -> None:
+    for item in items:
+        if item.key not in found or item.price < found[item.key].price:
+            found[item.key] = item
+
+
+def scrape_all_sources(
+    client: Client,
+    settings: Settings,
+) -> tuple[list[Listing], dict[str, str], tuple[str, ...]]:
+    found: dict[str, Listing] = {}
+    errors: dict[str, str] = {}
+    active_sources: list[str] = []
+
+    def run_multi(
+        source: str,
+        urls: tuple[str, ...],
+        fetcher: Callable[[str], list[Listing]],
+        *,
+        require_non_empty: bool = True,
+    ) -> None:
+        active_sources.append(source)
+        collected: list[Listing] = []
+        failures: list[str] = []
+        for idx, url in enumerate(urls):
+            try:
+                items = fetcher(url)
+                collected.extend(items)
+            except Exception as exc:
+                failures.append(str(exc))
+            if idx + 1 < len(urls):
+                time.sleep(random.uniform(0.25, 0.55))
+        _merge(found, collected)
+        if collected:
+            LOG.info("%s: parsed %d listings", source, len(collected))
+        elif failures or require_non_empty:
+            msg = failures[-1] if failures else "parsed 0 listings"
+            LOG.warning("%s failed: %s", source, msg)
+            errors[source] = msg
+
+    # Always-on cloud-safe sources
+    run_multi(
+        "apple_refurb",
+        (APPLE_REFURB_URL,),
+        lambda u: scrape_apple_refurb(client.get(u)),
+    )
+    run_multi(
+        "appleinsider",
+        APPLEINSIDER_URLS,
+        lambda u: scrape_appleinsider(client.get(u), page_url=u),
+    )
+    run_multi(
+        "owc",
+        OWC_URLS,
+        lambda u: scrape_owc(client.get(u), page_url=u),
+    )
+    run_multi(
+        "abt",
+        ABT_URLS,
+        lambda u: scrape_abt(client.get(u)),
+    )
+    run_multi(
+        "slickdeals",
+        SLICKDEALS_RSS_URLS,
+        lambda u: scrape_slickdeals_rss(client.get(u)),
+        require_non_empty=False,
+    )
+
+    # Optional / browser-impersonated / API sources
+    if settings.bestbuy_api_key or settings.enable_bestbuy_html:
+        active_sources.append("bestbuy")
+        bb_items: list[Listing] = []
+        bb_errs: list[str] = []
+        if settings.bestbuy_api_key:
+            try:
+                bb_items = _fetch_bestbuy_api(client, settings.bestbuy_api_key)
+            except Exception as exc:
+                bb_errs.append(str(exc))
+        if not bb_items and settings.enable_bestbuy_html:
+            for url in BESTBUY_URLS:
+                try:
+                    bb_items.extend(_fetch_with_profiles(client, url, scrape_bestbuy_html))
+                except Exception as exc:
+                    bb_errs.append(str(exc))
+        _merge(found, bb_items)
+        if bb_items:
+            LOG.info("bestbuy: parsed %d listings", len(bb_items))
+        else:
+            errors["bestbuy"] = bb_errs[-1] if bb_errs else "parsed 0 listings"
+
+    if settings.ebay_client_id and settings.ebay_client_secret:
+        active_sources.append("ebay")
+        try:
+            ebay_items = fetch_ebay_api(client, settings)
+            _merge(found, ebay_items)
+            LOG.info("ebay: parsed %d listings", len(ebay_items))
+        except Exception as exc:
+            errors["ebay"] = str(exc)
+
+    if settings.enable_bh:
+        run_multi("bh", BH_URLS, lambda u: _fetch_with_profiles(client, u, scrape_bh))
+
+    if settings.enable_microcenter:
+        run_multi(
+            "microcenter",
+            MICROCENTER_URLS,
+            lambda u: _fetch_with_profiles(client, u, scrape_microcenter),
+        )
+
+    if settings.enable_amazon:
+        run_multi(
+            "amazon",
+            AMAZON_URLS,
+            lambda u: _fetch_with_profiles(client, u, scrape_amazon, ("safari", "chrome")),
+        )
+
+    if settings.enable_adorama:
+        run_multi(
+            "adorama",
+            ADORAMA_URLS,
+            lambda u: _fetch_with_profiles(client, u, scrape_adorama),
+        )
+
+    return list(found.values()), errors, tuple(active_sources)

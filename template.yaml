@@ -1,0 +1,161 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  16-inch MacBook Pro deal tracker: EventBridge Scheduler -> Lambda -> DynamoDB -> ntfy.
+
+Parameters:
+  NtfyTopic:
+    Type: String
+    NoEcho: true
+    Description: Secret ntfy.sh topic name subscribed to on your phone.
+  NtfyToken:
+    Type: String
+    Default: ''
+    NoEcho: true
+    Description: Optional ntfy Bearer access token (tk_...) for a protected topic.
+  NtfyServer:
+    Type: String
+    Default: https://ntfy.sh
+  MinPrice:
+    Type: String
+    Default: '1200'
+    Description: Minimum USD price sanity floor (filters out accessories/parts).
+  MaxPrice:
+    Type: String
+    Default: '2500'
+    Description: Maximum USD deal alert price.
+  MinMemoryGB:
+    Type: String
+    Default: '36'
+    Description: Minimum RAM in GB (36 catches all tiers > 32 GB: 36/48/64/128 GB).
+  MinStorageGB:
+    Type: String
+    Default: '1000'
+    Description: Minimum SSD capacity in GB (1000 covers 1 TB).
+  MaxStorageGB:
+    Type: String
+    Default: '2048'
+    Description: Maximum SSD capacity in GB (2048 covers up to 2 TB).
+  AllowedChips:
+    Type: String
+    Default: 'M4 Pro,M4 Max,M5 Pro,M5 Max'
+  AllowedConditions:
+    Type: String
+    Default: 'new,apple_certified_refurbished,very_good_refurbished'
+  BestBuyApiKey:
+    Type: String
+    Default: ''
+    NoEcho: true
+    Description: Optional Best Buy Developer API key.
+  EbayClientId:
+    Type: String
+    Default: ''
+    NoEcho: true
+    Description: Optional eBay Browse API Client ID for Buy It Now & Refurbished listings.
+  EbayClientSecret:
+    Type: String
+    Default: ''
+    NoEcho: true
+    Description: Optional eBay Browse API Client Secret.
+  EnableBH:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false', 'auto']
+  EnableBestBuyHtml:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false', 'auto']
+  EnableMicroCenter:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false', 'auto']
+  EnableAmazon:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false', 'auto']
+  EnableAdorama:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false', 'auto']
+
+Resources:
+  TrackerStateTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableClass: STANDARD
+      BillingMode: PROVISIONED
+      ProvisionedThroughput:
+        ReadCapacityUnits: 1
+        WriteCapacityUnits: 1
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+
+  MacbookTrackerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ./
+      Handler: lambda_handler.lambda_handler
+      Runtime: python3.13
+      Architectures:
+        - x86_64
+      MemorySize: 256
+      Timeout: 120
+      Environment:
+        Variables:
+          MIN_PRICE: !Ref MinPrice
+          MAX_PRICE: !Ref MaxPrice
+          MIN_MEMORY_GB: !Ref MinMemoryGB
+          MIN_STORAGE_GB: !Ref MinStorageGB
+          MAX_STORAGE_GB: !Ref MaxStorageGB
+          ALLOWED_CHIPS: !Ref AllowedChips
+          ALLOWED_CONDITIONS: !Ref AllowedConditions
+          REQUEST_TIMEOUT_SECONDS: '15'
+          REALERT_AFTER_HOURS: '6'
+          NTFY_SERVER: !Ref NtfyServer
+          NTFY_TOPIC: !Ref NtfyTopic
+          NTFY_TOKEN: !Ref NtfyToken
+          BESTBUY_API_KEY: !Ref BestBuyApiKey
+          EBAY_CLIENT_ID: !Ref EbayClientId
+          EBAY_CLIENT_SECRET: !Ref EbayClientSecret
+          ENABLE_BH: !Ref EnableBH
+          ENABLE_BESTBUY_HTML: !Ref EnableBestBuyHtml
+          ENABLE_MICROCENTER: !Ref EnableMicroCenter
+          ENABLE_AMAZON: !Ref EnableAmazon
+          ENABLE_ADORAMA: !Ref EnableAdorama
+          SOURCE_ALERT_AFTER: '3'
+          SOURCE_REALERT_HOURS: '6'
+          DYNAMODB_TABLE: !Ref TrackerStateTable
+          LOG_LEVEL: INFO
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref TrackerStateTable
+      Events:
+        FiveMinutePoll:
+          Type: ScheduleV2
+          Properties:
+            Description: Poll 16-inch MacBook Pro deals every 5 minutes.
+            ScheduleExpression: rate(5 minutes)
+            State: ENABLED
+            FlexibleTimeWindow:
+              Mode: 'OFF'
+            RetryPolicy:
+              MaximumRetryAttempts: 0
+              MaximumEventAgeInSeconds: 240
+
+  TrackerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${MacbookTrackerFunction}
+      RetentionInDays: 7
+
+Outputs:
+  FunctionName:
+    Description: Lambda function running the MacBook Pro 16 tracker.
+    Value: !Ref MacbookTrackerFunction
+  StateTableName:
+    Description: DynamoDB table containing dedupe and health state.
+    Value: !Ref TrackerStateTable

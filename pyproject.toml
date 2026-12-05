@@ -1,0 +1,10 @@
+[project]
+name = "macbook-tracker"
+version = "0.1.0"
+description = "16-inch MacBook Pro (M4/M5 Pro & Max) deal tracker with AWS Lambda and ntfy push alerts"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "beautifulsoup4>=4.12,<5",
+    "curl-cffi>=0.7,<1",
+]

@@ -146,6 +146,7 @@ NON_BUY_NOW_TERMS = (
 SOURCE_DISPLAY_NAMES = {
     "apple_refurb": "Apple Certified Refurbished",
     "appleinsider": "AppleInsider Price Guide",
+    "expercom": "Expercom",
     "owc": "OWC (MacSales)",
     "abt": "Abt Electronics",
     "slickdeals": "Slickdeals",

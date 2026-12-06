@@ -47,6 +47,10 @@ ABT_URLS = tuple(
 )
 SLICKDEALS_RSS_URLS = (
     "https://slickdeals.net/newsearch.php?q=macbook+pro+16&searcharea=deals&searchin=first&rss=1",
+    "https://slickdeals.net/newsearch.php?q=costco+macbook+pro&searcharea=deals&searchin=first&rss=1",
+)
+EXPERCOM_URLS = (
+    "https://www.expercom.com/collections/16-inch-macbook-pro/products.json?limit=250",
 )
 BH_URLS = tuple(
     f"https://www.bhphotovideo.com/c/search?q={quote_plus(term)}&sts=ma"
@@ -483,7 +487,11 @@ def scrape_slickdeals_rss(xml_text: str, *, max_age_days: int = 7) -> list[Listi
         link = (item.findtext("link") or "").strip()
         guid = (item.findtext("guid") or link).strip()
         desc_html = item.findtext("description") or ""
-        desc = normalize_text(BeautifulSoup(desc_html, "html.parser").get_text(" ", strip=True))
+        desc = normalize_text(
+            BeautifulSoup(desc_html, "html.parser").get_text(" ", strip=True)
+            if "<" in desc_html
+            else desc_html
+        )
         pub_raw = (item.findtext("pubDate") or "").strip()
 
         if not title or not link:
@@ -868,6 +876,44 @@ def scrape_adorama(html: str) -> list[Listing]:
     return list(found.values())
 
 
+def scrape_expercom(payload: str) -> list[Listing]:
+    data = json.loads(payload)
+    out: dict[str, Listing] = {}
+    for prod in data.get("products", []):
+        title = str(prod.get("title") or "").strip()
+        handle = str(prod.get("handle") or "").strip()
+        if not title or not handle or "macbook" not in title.lower():
+            continue
+        raw_tags = prod.get("tags") or []
+        tags = " ".join(str(t) for t in raw_tags) if isinstance(raw_tags, list) else str(raw_tags)
+        prod_type = str(prod.get("product_type") or "")
+        variants = prod.get("variants") or []
+        base_url = f"https://www.expercom.com/products/{handle}"
+        for var in variants:
+            sid = str(var.get("id") or prod.get("id") or "").strip()
+            price_raw = var.get("price")
+            if not sid or price_raw in (None, ""):
+                continue
+            try:
+                price = float(price_raw)
+            except (TypeError, ValueError):
+                continue
+            v_title = str(var.get("title") or "").strip()
+            full_title = title if v_title in ("", "Default Title") else f"{title} ({v_title})"
+            url = base_url if len(variants) == 1 else f"{base_url}?variant={sid}"
+            out[sid] = make_listing(
+                "expercom",
+                sid,
+                full_title,
+                url,
+                price,
+                text=f"{full_title} {prod_type} {tags}".strip(),
+                in_stock=bool(var.get("available", False)),
+                retailer="Expercom",
+            )
+    return list(out.values())
+
+
 # ---------------------------------------------------------------------------
 # 7. Official eBay Browse API (optional EBAY_CLIENT_ID + EBAY_CLIENT_SECRET)
 # ---------------------------------------------------------------------------
@@ -1127,6 +1173,16 @@ def scrape_all_sources(
                 SLICKDEALS_RSS_URLS,
                 lambda u: scrape_slickdeals_rss(client.get(u)),
                 require_non_empty=False,
+            ),
+        )
+    )
+    tasks.append(
+        (
+            "expercom",
+            make_multi_runner(
+                "expercom",
+                EXPERCOM_URLS,
+                lambda u: scrape_expercom(client.get(u, headers={"Accept": "application/json"})),
             ),
         )
     )

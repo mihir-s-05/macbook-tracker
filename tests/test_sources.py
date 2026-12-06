@@ -11,6 +11,7 @@ from sources import (
     scrape_bestbuy_html,
     scrape_bestbuy_priceblocks,
     scrape_ebay_api,
+    scrape_expercom,
     scrape_owc,
     scrape_slickdeals_rss,
 )
@@ -295,6 +296,38 @@ class TestSources(unittest.TestCase):
         pb_matches = [x for x in pb_items if is_target_match(x, self.settings)]
         self.assertEqual(len(pb_matches), 1)
         self.assertEqual(pb_matches[0].source_id, "6602756")
+
+    def test_scrape_expercom_shopify_json(self) -> None:
+        payload = json.dumps(
+            {
+                "products": [
+                    {
+                        "id": 154996,
+                        "title": "16-inch MacBook Pro - M5 Pro 18-core CPU 20-core GPU - 48GB Memory - 1TB Storage - Silver",
+                        "handle": "16-inch-macbook-pro-m5-pro-48gb-1tb-silver",
+                        "product_type": "MacBook Pro",
+                        "tags": ["Apple", "M5 Pro"],
+                        "variants": [
+                            {"id": 551122, "title": "Default Title", "price": "2449.00", "available": True}
+                        ],
+                    },
+                    {
+                        "id": 154997,
+                        "title": "16-inch MacBook Pro - M4 Pro - 24GB Memory - 512GB Storage",
+                        "handle": "16-inch-macbook-pro-m4-pro-24gb-512gb",
+                        "variants": [
+                            {"id": 551123, "title": "Default Title", "price": "2199.00", "available": True}
+                        ],
+                    },
+                ]
+            }
+        )
+        items = scrape_expercom(payload)
+        self.assertEqual(len(items), 2)
+        matches = [x for x in items if is_target_match(x, self.settings)]
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0].source_id, "551122")
+        self.assertEqual(matches[0].retailer, "Expercom")
 
 
 if __name__ == "__main__":

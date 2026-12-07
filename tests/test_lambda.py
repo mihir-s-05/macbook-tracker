@@ -1,3 +1,6 @@
+import hashlib
+import json
+import os
 import unittest
 from unittest.mock import patch
 
@@ -96,6 +99,32 @@ class TestLambdaCycle(unittest.TestCase):
             res4 = lambda_handler.run_lambda_cycle(self.settings, self.client, self.store, now=400.0)
             self.assertEqual(res4["health_notifications_sent"], 1)
             self.assertIn("recovered", mock_msg.call_args.kwargs["title"].lower())
+
+    def test_ebay_marketplace_deletion_challenge_and_post(self) -> None:
+        token = "mbp16-ebay-verification-token-1234567890"
+        challenge = "challenge-abc-123"
+        endpoint = "https://example.lambda-url.us-east-1.on.aws/"
+        expected = hashlib.sha256(f"{challenge}{token}{endpoint}".encode("utf-8")).hexdigest()
+
+        with patch.dict(os.environ, {"EBAY_VERIFICATION_TOKEN": token}):
+            get_event = {
+                "rawPath": "/",
+                "headers": {"host": "example.lambda-url.us-east-1.on.aws", "x-forwarded-proto": "https"},
+                "queryStringParameters": {"challenge_code": challenge},
+                "requestContext": {"http": {"method": "GET", "path": "/"}},
+            }
+            resp = lambda_handler.lambda_handler(get_event, None)
+            self.assertEqual(resp["statusCode"], 200)
+            self.assertEqual(json.loads(resp["body"])["challengeResponse"], expected)
+
+            post_event = {
+                "rawPath": "/",
+                "requestContext": {"http": {"method": "POST", "path": "/"}},
+                "body": "{}",
+            }
+            post_resp = lambda_handler.lambda_handler(post_event, None)
+            self.assertEqual(post_resp["statusCode"], 200)
+            self.assertEqual(json.loads(post_resp["body"]), {"ok": True})
 
 
 if __name__ == "__main__":

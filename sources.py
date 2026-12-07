@@ -1008,22 +1008,34 @@ def fetch_ebay_api(client: Client, settings: Settings) -> list[Listing]:
         f"buyingOptions:{{FIXED_PRICE}},price:[{lo}..{hi}],priceCurrency:USD,"
         "conditionIds:{1000|2000|2010|2020}"
     )
-    for query in ("MacBook Pro 16 M4", "MacBook Pro 16 M5"):
+    ebay_queries = (
+        "MacBook Pro 16 M4",
+        "MacBook Pro 16 M5",
+        "MacBook Pro 16 M4 48GB",
+        "MacBook Pro 16 M4 Max 36GB",
+        "MacBook Pro 16 M5 48GB",
+    )
+
+    def _fetch_one(query: str) -> list[Listing]:
         params = urlencode(
             {
                 "q": query,
                 "category_ids": "111422",
                 "filter": filter_expr,
-                "limit": "50",
+                "limit": "100",
             }
         )
         raw = client.get(
             f"https://api.ebay.com/buy/browse/v1/item_summary/search?{params}",
             headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
         )
-        for item in scrape_ebay_api(raw):
-            if item.source_id not in found or item.price < found[item.source_id].price:
-                found[item.source_id] = item
+        return scrape_ebay_api(raw)
+
+    with ThreadPoolExecutor(max_workers=len(ebay_queries)) as pool:
+        for items in pool.map(_fetch_one, ebay_queries):
+            for item in items:
+                if item.source_id not in found or item.price < found[item.source_id].price:
+                    found[item.source_id] = item
     return list(found.values())
 
 

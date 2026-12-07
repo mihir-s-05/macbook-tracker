@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -97,10 +98,48 @@ def run_lambda_cycle(
 _CLIENT: Client | None = None
 
 
+def handle_ebay_deletion_http(event: dict[str, Any]) -> dict[str, Any]:
+    """Handle eBay Marketplace Account Deletion verification (GET) and webhook (POST)."""
+    req_ctx = event.get("requestContext") or {}
+    http_ctx = req_ctx.get("http") or {}
+    method = str(http_ctx.get("method") or "GET").upper()
+    query = event.get("queryStringParameters") or {}
+
+    if method == "GET":
+        challenge_code = str(query.get("challenge_code") or "").strip()
+        token = os.getenv("EBAY_VERIFICATION_TOKEN", "").strip()
+        if not challenge_code or not token:
+            return {
+                "statusCode": 400,
+                "headers": {"Content-Type": "application/json"},
+                "body": json.dumps({"error": "missing challenge_code or verification token"}),
+            }
+        headers = {str(k).lower(): str(v) for k, v in (event.get("headers") or {}).items()}
+        host = headers.get("host") or str(req_ctx.get("domainName") or "")
+        proto = headers.get("x-forwarded-proto", "https")
+        raw_path = str(event.get("rawPath") or http_ctx.get("path") or "/")
+        endpoint = os.getenv("EBAY_DELETION_ENDPOINT", "").strip() or f"{proto}://{host}{raw_path}"
+        digest = hashlib.sha256(f"{challenge_code}{token}{endpoint}".encode("utf-8")).hexdigest()
+        return {
+            "statusCode": 200,
+            "headers": {"Content-Type": "application/json"},
+            "body": json.dumps({"challengeResponse": digest}),
+        }
+
+    return {
+        "statusCode": 200,
+        "headers": {"Content-Type": "application/json"},
+        "body": json.dumps({"ok": True}),
+    }
+
+
 def lambda_handler(event: dict[str, Any] | None, context: Any) -> dict[str, Any]:
     global _CLIENT
 
     logging.getLogger().setLevel(os.getenv("LOG_LEVEL", "INFO").upper())
+    if isinstance(event, dict) and isinstance((event.get("requestContext") or {}).get("http"), dict):
+        return handle_ebay_deletion_http(event)
+
     settings = Settings.from_env()
 
     table_name = os.getenv("DYNAMODB_TABLE", "").strip()

@@ -57,6 +57,11 @@ Parameters:
     Default: ''
     NoEcho: true
     Description: Optional eBay Browse API Client Secret.
+  EbayVerificationToken:
+    Type: String
+    Default: ''
+    NoEcho: true
+    Description: Optional 32-80 char verification token for eBay Marketplace Account Deletion endpoint.
   EnableAppleInsider:
     Type: String
     Default: 'false'
@@ -109,6 +114,8 @@ Resources:
         - x86_64
       MemorySize: 256
       Timeout: 55
+      FunctionUrlConfig:
+        AuthType: NONE
       Environment:
         Variables:
           MIN_PRICE: !Ref MinPrice
@@ -126,6 +133,7 @@ Resources:
           BESTBUY_API_KEY: !Ref BestBuyApiKey
           EBAY_CLIENT_ID: !Ref EbayClientId
           EBAY_CLIENT_SECRET: !Ref EbayClientSecret
+          EBAY_VERIFICATION_TOKEN: !Ref EbayVerificationToken
           ENABLE_APPLEINSIDER: !Ref EnableAppleInsider
           ENABLE_BH: !Ref EnableBH
           ENABLE_BESTBUY_HTML: !Ref EnableBestBuyHtml
@@ -165,3 +173,6 @@ Outputs:
   StateTableName:
     Description: DynamoDB table containing dedupe and health state.
     Value: !Ref TrackerStateTable
+  EbayDeletionEndpoint:
+    Description: Public HTTPS Lambda Function URL for eBay Marketplace Account Deletion verification.
+    Value: !GetAtt MacbookTrackerFunctionUrl.FunctionUrl

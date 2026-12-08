@@ -1013,21 +1013,33 @@ def fetch_ebay_api(
         f"buyingOptions:{{FIXED_PRICE}},price:[{lo}..{hi}],priceCurrency:USD,"
         "conditionIds:{1000|2000|2010|2020}"
     )
-    # Rotate 2 queries per 1-minute cycle (2,880 calls/day) to stay safely under eBay's 5,000/day limit.
+    # Run 3 queries per 1-minute cycle (4,320 calls/day < 5,000/day limit):
+    # - M4 & M5 broad feeds sorted by newlyListed every minute (catches fresh drops immediately)
+    # - 1 rotating high-RAM Best-Match query every minute (catches older price-dropped stock)
     minute = int((time.time() if now is None else now) // 60)
-    broad_queries = ("MacBook Pro 16 M4", "MacBook Pro 16 M5")
-    ram_queries = ("MacBook Pro 16 M4 48GB", "MacBook Pro 16 M4 Max 36GB", "MacBook Pro 16 M5 48GB")
-    ebay_queries = (broad_queries[minute % len(broad_queries)], ram_queries[minute % len(ram_queries)])
+    ram_queries = (
+        "MacBook Pro 16 M4 48GB",
+        "MacBook Pro 16 M4 Max 36GB",
+        "MacBook Pro 16 M5 48GB",
+        "MacBook Pro 16 64GB",
+    )
+    ebay_queries: tuple[tuple[str, str | None], ...] = (
+        ("MacBook Pro 16 M4", "newlyListed"),
+        ("MacBook Pro 16 M5", "newlyListed"),
+        (ram_queries[minute % len(ram_queries)], None),
+    )
 
-    def _fetch_one(query: str) -> list[Listing]:
-        params = urlencode(
-            {
-                "q": query,
-                "category_ids": "111422",
-                "filter": filter_expr,
-                "limit": "200",
-            }
-        )
+    def _fetch_one(spec: tuple[str, str | None]) -> list[Listing]:
+        query, sort_order = spec
+        query_params: dict[str, str] = {
+            "q": query,
+            "category_ids": "111422",
+            "filter": filter_expr,
+            "limit": "200",
+        }
+        if sort_order:
+            query_params["sort"] = sort_order
+        params = urlencode(query_params)
         raw = client.get(
             f"https://api.ebay.com/buy/browse/v1/item_summary/search?{params}",
             headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},

@@ -332,29 +332,30 @@ class TestSources(unittest.TestCase):
         self.assertEqual(matches[0].source_id, "551122")
         self.assertEqual(matches[0].retailer, "Expercom")
 
-    def test_fetch_ebay_api_rotates_two_queries_per_minute(self) -> None:
-        seen_queries: list[str] = []
+    def test_fetch_ebay_api_uses_three_queries_per_minute_with_newly_listed(self) -> None:
+        seen_calls: list[tuple[str, str]] = []
 
         class FakeClient:
             def get(self, url: str, **_kwargs: object) -> str:
-                q = parse_qs(urlparse(url).query)["q"][0]
-                seen_queries.append(q)
+                qs = parse_qs(urlparse(url).query)
+                seen_calls.append((qs["q"][0], qs.get("sort", [""])[0]))
                 return json.dumps({"itemSummaries": []})
 
         settings = Settings(ebay_client_id="id", ebay_client_secret="secret")
         with patch("sources._get_ebay_token", return_value="tok"):
-            for m in range(6):
+            for m in range(4):
                 fetch_ebay_api(FakeClient(), settings, now=float(m * 60))
 
-        self.assertEqual(len(seen_queries), 12)
+        self.assertEqual(len(seen_calls), 12)
         self.assertEqual(
-            set(seen_queries),
+            set(seen_calls),
             {
-                "MacBook Pro 16 M4",
-                "MacBook Pro 16 M5",
-                "MacBook Pro 16 M4 48GB",
-                "MacBook Pro 16 M4 Max 36GB",
-                "MacBook Pro 16 M5 48GB",
+                ("MacBook Pro 16 M4", "newlyListed"),
+                ("MacBook Pro 16 M5", "newlyListed"),
+                ("MacBook Pro 16 M4 48GB", ""),
+                ("MacBook Pro 16 M4 Max 36GB", ""),
+                ("MacBook Pro 16 M5 48GB", ""),
+                ("MacBook Pro 16 64GB", ""),
             },
         )
 

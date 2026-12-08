@@ -1,9 +1,12 @@
 import json
 import unittest
 from datetime import datetime, timezone
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlparse
 
 from macbook_tracker import Settings, is_target_match
 from sources import (
+    fetch_ebay_api,
     scrape_abt,
     scrape_apple_refurb,
     scrape_appleinsider,
@@ -328,6 +331,32 @@ class TestSources(unittest.TestCase):
         self.assertEqual(len(matches), 1)
         self.assertEqual(matches[0].source_id, "551122")
         self.assertEqual(matches[0].retailer, "Expercom")
+
+    def test_fetch_ebay_api_rotates_two_queries_per_minute(self) -> None:
+        seen_queries: list[str] = []
+
+        class FakeClient:
+            def get(self, url: str, **_kwargs: object) -> str:
+                q = parse_qs(urlparse(url).query)["q"][0]
+                seen_queries.append(q)
+                return json.dumps({"itemSummaries": []})
+
+        settings = Settings(ebay_client_id="id", ebay_client_secret="secret")
+        with patch("sources._get_ebay_token", return_value="tok"):
+            for m in range(6):
+                fetch_ebay_api(FakeClient(), settings, now=float(m * 60))
+
+        self.assertEqual(len(seen_queries), 12)
+        self.assertEqual(
+            set(seen_queries),
+            {
+                "MacBook Pro 16 M4",
+                "MacBook Pro 16 M5",
+                "MacBook Pro 16 M4 48GB",
+                "MacBook Pro 16 M4 Max 36GB",
+                "MacBook Pro 16 M5 48GB",
+            },
+        )
 
 
 if __name__ == "__main__":

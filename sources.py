@@ -999,7 +999,12 @@ def _get_ebay_token(client: Client, client_id: str, client_secret: str) -> str:
     return access_token
 
 
-def fetch_ebay_api(client: Client, settings: Settings) -> list[Listing]:
+def fetch_ebay_api(
+    client: Client,
+    settings: Settings,
+    *,
+    now: float | None = None,
+) -> list[Listing]:
     token = _get_ebay_token(client, settings.ebay_client_id, settings.ebay_client_secret)
     found: dict[str, Listing] = {}
     lo = int(settings.min_price)
@@ -1008,13 +1013,11 @@ def fetch_ebay_api(client: Client, settings: Settings) -> list[Listing]:
         f"buyingOptions:{{FIXED_PRICE}},price:[{lo}..{hi}],priceCurrency:USD,"
         "conditionIds:{1000|2000|2010|2020}"
     )
-    ebay_queries = (
-        "MacBook Pro 16 M4",
-        "MacBook Pro 16 M5",
-        "MacBook Pro 16 M4 48GB",
-        "MacBook Pro 16 M4 Max 36GB",
-        "MacBook Pro 16 M5 48GB",
-    )
+    # Rotate 2 queries per 1-minute cycle (2,880 calls/day) to stay safely under eBay's 5,000/day limit.
+    minute = int((time.time() if now is None else now) // 60)
+    broad_queries = ("MacBook Pro 16 M4", "MacBook Pro 16 M5")
+    ram_queries = ("MacBook Pro 16 M4 48GB", "MacBook Pro 16 M4 Max 36GB", "MacBook Pro 16 M5 48GB")
+    ebay_queries = (broad_queries[minute % len(broad_queries)], ram_queries[minute % len(ram_queries)])
 
     def _fetch_one(query: str) -> list[Listing]:
         params = urlencode(
@@ -1022,7 +1025,7 @@ def fetch_ebay_api(client: Client, settings: Settings) -> list[Listing]:
                 "q": query,
                 "category_ids": "111422",
                 "filter": filter_expr,
-                "limit": "100",
+                "limit": "200",
             }
         )
         raw = client.get(

@@ -41,7 +41,39 @@ Parameters:
     Default: 'M4 Pro,M4 Max,M5 Pro,M5 Max'
   AllowedConditions:
     Type: String
-    Default: 'new,apple_certified_refurbished,very_good_refurbished'
+    Default: 'new,apple_certified_refurbished,very_good_refurbished,open_box'
+    Description: open_box applies to eBay Open Box (conditionId 1500) from sellers passing the feedback floor.
+  PriceCaps:
+    Type: String
+    Default: ''
+    Description: >-
+      Optional per-config buy-now caps, CHIP:RAM:STORAGE=USD separated by ';' ('*' = any),
+      e.g. 'M4 Max:48:*=2700;*:*:2TB=2650'. Highest matching rule wins; otherwise MaxPrice.
+  BestOfferHeadroom:
+    Type: String
+    Default: '250'
+    Description: eBay Best Offer listings up to cap + this many USD are sent as negotiation alerts (0 disables).
+  EbaySearchHeadroom:
+    Type: String
+    Default: '350'
+    Description: eBay search reaches this far above the highest cap so coupons can bring listings under it.
+  EbayMinFeedbackPct:
+    Type: String
+    Default: '98'
+  EbayMinFeedbackScore:
+    Type: String
+    Default: '50'
+  EbayDailyCallBudget:
+    Type: String
+    Default: '4900'
+    Description: Hard daily Browse API budget (eBay limit is 5000); searches are reserved first, getItem uses the rest.
+  EbayMaxLookupsPerCycle:
+    Type: String
+    Default: '5'
+  EbayRequireReturns:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
   BestBuyApiKey:
     Type: String
     Default: ''
@@ -134,6 +166,16 @@ Resources:
           EBAY_CLIENT_ID: !Ref EbayClientId
           EBAY_CLIENT_SECRET: !Ref EbayClientSecret
           EBAY_VERIFICATION_TOKEN: !Ref EbayVerificationToken
+          PRICE_CAPS: !Ref PriceCaps
+          BEST_OFFER_HEADROOM: !Ref BestOfferHeadroom
+          OFFER_REALERT_HOURS: '24'
+          EBAY_SEARCH_HEADROOM: !Ref EbaySearchHeadroom
+          EBAY_MIN_FEEDBACK_PCT: !Ref EbayMinFeedbackPct
+          EBAY_MIN_FEEDBACK_SCORE: !Ref EbayMinFeedbackScore
+          EBAY_DAILY_CALL_BUDGET: !Ref EbayDailyCallBudget
+          EBAY_MAX_LOOKUPS_PER_CYCLE: !Ref EbayMaxLookupsPerCycle
+          EBAY_CACHE_HOURS: '6'
+          EBAY_REQUIRE_RETURNS: !Ref EbayRequireReturns
           ENABLE_APPLEINSIDER: !Ref EnableAppleInsider
           ENABLE_BH: !Ref EnableBH
           ENABLE_BESTBUY_HTML: !Ref EnableBestBuyHtml

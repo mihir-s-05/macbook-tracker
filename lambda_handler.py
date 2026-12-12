@@ -56,10 +56,12 @@ def run_lambda_cycle(
     now: float | None = None,
 ) -> dict[str, Any]:
     ts = time.time() if now is None else now
-    items, errors, active_sources = scrape_all_sources(client, settings)
-
     state = store.load()
     state.setdefault("listings", {})
+    # eBay getItem cache (<= 6 h, derived fields only) + daily API call budget live in state.
+    items, errors, active_sources = scrape_all_sources(
+        client, settings, ebay_state=state.setdefault("ebay", {})
+    )
 
     disabled_sources = [
         name

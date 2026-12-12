@@ -186,6 +186,18 @@ class Listing:
     in_stock: bool = True
     buy_now: bool = True
     retailer: str = ""
+    # Price before a confirmed coupon (0 = no coupon applied; `price` is what you'd pay).
+    list_price: float = 0.0
+    coupon_code: str = ""
+    coupon_discount: float = 0.0
+    coupon_expires: str = ""
+    # eBay listing accepts Best Offer (negotiation opportunity above the buy-now cap).
+    best_offer: bool = False
+    # Coupon advertised in search results but not (yet) verified via getItem.
+    coupon_unverified: bool = False
+    seller_feedback_pct: float = -1.0
+    seller_feedback_score: int = -1
+    notes: str = ""
 
     @property
     def key(self) -> str:
@@ -204,6 +216,7 @@ class Settings:
         "new",
         "apple_certified_refurbished",
         "very_good_refurbished",
+        "open_box",
     )
     poll_seconds: int = 60
     timeout: int = 20
@@ -225,6 +238,19 @@ class Settings:
     enable_adorama: bool = False
     source_alert_after: int = 3
     source_realert_hours: float = 6.0
+    # Per-config buy-now caps, e.g. (("M4 MAX", 48, 0, 2700.0),) ; 0 = wildcard.
+    price_caps: tuple[tuple[str, int, int, float], ...] = ()
+    # Best Offer listings up to cap + this are sent as "negotiation" alerts (0 disables).
+    best_offer_headroom: float = 250.0
+    offer_realert_hours: float = 24.0
+    # eBay search reaches this far above the highest cap so coupons can pull listings under it.
+    ebay_search_headroom: float = 350.0
+    ebay_min_feedback_pct: float = 98.0
+    ebay_min_feedback_score: int = 50
+    ebay_daily_call_budget: int = 4900
+    ebay_max_lookups_per_cycle: int = 5
+    ebay_cache_hours: float = 6.0
+    ebay_require_returns: bool = False
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -237,7 +263,7 @@ class Settings:
             x.strip().lower()
             for x in os.getenv(
                 "ALLOWED_CONDITIONS",
-                "new,apple_certified_refurbished,very_good_refurbished",
+                "new,apple_certified_refurbished,very_good_refurbished,open_box",
             ).split(",")
             if x.strip()
         )
@@ -274,7 +300,63 @@ class Settings:
             enable_adorama=_parse_bool_env("ENABLE_ADORAMA", False),
             source_alert_after=max(1, int(os.getenv("SOURCE_ALERT_AFTER", "3"))),
             source_realert_hours=float(os.getenv("SOURCE_REALERT_HOURS", "6")),
+            price_caps=parse_price_caps(os.getenv("PRICE_CAPS", "")),
+            best_offer_headroom=float(os.getenv("BEST_OFFER_HEADROOM", "250") or 0),
+            offer_realert_hours=float(os.getenv("OFFER_REALERT_HOURS", "24")),
+            ebay_search_headroom=float(os.getenv("EBAY_SEARCH_HEADROOM", "350") or 0),
+            ebay_min_feedback_pct=float(os.getenv("EBAY_MIN_FEEDBACK_PCT", "98") or 0),
+            ebay_min_feedback_score=int(os.getenv("EBAY_MIN_FEEDBACK_SCORE", "50") or 0),
+            ebay_daily_call_budget=int(os.getenv("EBAY_DAILY_CALL_BUDGET", "4900")),
+            ebay_max_lookups_per_cycle=max(0, int(os.getenv("EBAY_MAX_LOOKUPS_PER_CYCLE", "5"))),
+            ebay_cache_hours=min(6.0, float(os.getenv("EBAY_CACHE_HOURS", "6"))),
+            ebay_require_returns=_parse_bool_env("EBAY_REQUIRE_RETURNS", False),
         )
+
+
+def parse_price_caps(raw: str) -> tuple[tuple[str, int, int, float], ...]:
+    """Parse PRICE_CAPS like 'M4 Max:48:2TB=2700; *:*:2TB=2650; M5 Pro:48:*=2600'.
+
+    Each rule is CHIP:RAM:STORAGE=USD, '*' is a wildcard. Separate rules with ';'.
+    When several rules match a listing the highest cap wins; no match -> MAX_PRICE.
+    """
+    caps: list[tuple[str, int, int, float]] = []
+    for rule in re.split(r"[;\n]", raw or ""):
+        rule = rule.strip()
+        if not rule:
+            continue
+        try:
+            spec, price = rule.split("=", 1)
+            chip, ram, storage = (part.strip() for part in spec.split(":"))
+            chip_norm = "" if chip in ("", "*") else " ".join(chip.upper().split())
+            ram_gb = 0 if ram in ("", "*") else parse_memory(ram if "gb" in ram.lower() else f"{ram}GB")
+            storage_gb = 0 if storage in ("", "*") else parse_capacity(
+                storage if re.search(r"[tg]b", storage, re.I) else f"{storage}GB"
+            )
+            caps.append((chip_norm, ram_gb, storage_gb, float(price.strip().lstrip("$").replace(",", ""))))
+        except ValueError:
+            LOG.warning("Ignoring malformed PRICE_CAPS rule: %r", rule)
+    return tuple(caps)
+
+
+def _storage_matches(rule_gb: int, item_gb: int) -> bool:
+    # 1 TB is reported as 1000 or 1024 depending on the retailer.
+    return abs(rule_gb - item_gb) <= 48 or abs(rule_gb - item_gb) / max(rule_gb, 1) < 0.03
+
+
+def price_cap_for(item: "Listing", settings: "Settings") -> float:
+    chip_norm = " ".join(item.chip.upper().split())
+    caps = [
+        cap
+        for chip, ram, storage, cap in settings.price_caps
+        if (not chip or chip == chip_norm)
+        and (not ram or ram == item.memory_gb)
+        and (not storage or _storage_matches(storage, item.storage_gb))
+    ]
+    return max(caps) if caps else settings.max_price
+
+
+def highest_price_cap(settings: "Settings") -> float:
+    return max([settings.max_price, *(cap for *_, cap in settings.price_caps)])
 
 
 class Client:
@@ -432,6 +514,7 @@ def make_listing(
     model: str | None = None,
     display_inches: float | None = None,
     retailer: str = "",
+    **extra: Any,
 ) -> Listing:
     full_text = text or title
     pmem, pstore, pchip, pmodel, pdisp = parse_specs(full_text)
@@ -454,11 +537,12 @@ def make_listing(
         in_stock=in_stock,
         buy_now=resolved_buy_now,
         retailer=retailer,
+        **extra,
     )
 
 
-def is_target_match(item: Listing, settings: Settings) -> bool:
-    """Match 16-inch MacBook Pro deals meeting the user's strict criteria."""
+def _spec_match(item: Listing, settings: Settings) -> bool:
+    """Everything except price: model, size, chip, RAM, SSD, condition, buy-now."""
 
     chip_norm = " ".join(item.chip.upper().split())
     norm_title = normalize_text(item.title).lower()
@@ -476,8 +560,28 @@ def is_target_match(item: Listing, settings: Settings) -> bool:
         and item.memory_gb >= settings.min_memory_gb
         and settings.min_storage_gb <= item.storage_gb <= settings.max_storage_gb
         and item.condition in settings.allowed_conditions
-        and settings.min_price <= item.price <= settings.max_price
     )
+
+
+def is_target_match(item: Listing, settings: Settings) -> bool:
+    """Buy-now deal: specs match and the price you'd pay is within the config's cap."""
+    return _spec_match(item, settings) and settings.min_price <= item.price <= price_cap_for(item, settings)
+
+
+def is_offer_match(item: Listing, settings: Settings) -> bool:
+    """Negotiation opportunity: Best Offer listing a little above the cap (never auto-offered)."""
+    if not item.best_offer or settings.best_offer_headroom <= 0:
+        return False
+    cap = price_cap_for(item, settings)
+    return _spec_match(item, settings) and cap < item.price <= cap + settings.best_offer_headroom
+
+
+def deal_category(item: Listing, settings: Settings) -> str | None:
+    if is_target_match(item, settings):
+        return "buy"
+    if is_offer_match(item, settings):
+        return "offer"
+    return None
 
 
 def load_state(path: str) -> dict[str, Any]:
@@ -499,7 +603,9 @@ def save_state(path: str, state: dict[str, Any]) -> None:
     tmp.replace(p)
 
 
-def build_ntfy_request(settings: Settings, item: Listing) -> tuple[str, dict[str, str], str]:
+def build_ntfy_request(
+    settings: Settings, item: Listing, category: str = "buy"
+) -> tuple[str, dict[str, str], str]:
     topic = quote(settings.ntfy_topic, safe="")
     url = f"{settings.ntfy_server}/{topic}"
     source_name = SOURCE_DISPLAY_NAMES.get(item.source, item.source)
@@ -515,16 +621,39 @@ def build_ntfy_request(settings: Settings, item: Listing) -> tuple[str, dict[str
     elif item.storage_gb in (2000, 2048):
         storage_str = "2 TB"
 
-    body = (
-        f"${item.price:,.2f} — {item.title}\n"
-        f'16" MacBook Pro · {item.chip} · {item.memory_gb} GB RAM · {storage_str} SSD\n'
-        f"{source_name} · {item.condition.replace('_', ' ')} · Buy Now\n"
-        "Tap to open the listing. Verify specs & stock before checkout."
-    )
+    cap = price_cap_for(item, settings)
+    lines = [f"${item.price:,.2f} — {item.title}"]
+    if item.coupon_code and item.coupon_discount > 0:
+        lines.append(
+            f"Confirmed coupon {item.coupon_code}: -${item.coupon_discount:,.2f} "
+            f"(list ${item.list_price:,.2f})"
+            + (f", expires {item.coupon_expires[:10]}" if item.coupon_expires else "")
+        )
+    elif item.coupon_unverified:
+        lines.append("eBay shows a coupon on this listing (not verified — may lower the price further)")
+    lines.append(f'16" MacBook Pro · {item.chip} · {item.memory_gb} GB RAM · {storage_str} SSD')
+    mode = "Buy Now" + (" or Best Offer" if item.best_offer else "")
+    lines.append(f"{source_name} · {item.condition.replace('_', ' ')} · {mode}")
+    if item.seller_feedback_score >= 0:
+        lines.append(f"Seller {item.seller_feedback_pct:g}% positive · {item.seller_feedback_score:,} ratings")
+    if item.notes:
+        lines.append(item.notes)
+    if category == "offer":
+        lines.append(
+            f"Asking ${item.price - cap:,.0f} over your ${cap:,.0f} cap — consider sending an offer "
+            f"around ${cap:,.0f}. Nothing is offered automatically."
+        )
+        title = f'MBP 16" Offer target: ${item.price:,.0f} ({item.chip}, {item.memory_gb}GB/{storage_str})'
+        priority, tags = "high", "handshake,computer"
+    else:
+        lines.append("Tap to open the listing. Verify specs & stock before checkout.")
+        title = f'MBP 16" Deal: ${item.price:,.0f} ({item.chip}, {item.memory_gb}GB/{storage_str})'
+        priority, tags = "urgent", "rotating_light,computer"
+    body = "\n".join(lines)
     headers = {
-        "Title": f'MBP 16" Deal: ${item.price:,.0f} ({item.chip}, {item.memory_gb}GB/{storage_str})',
-        "Priority": "urgent",
-        "Tags": "rotating_light,computer",
+        "Title": title,
+        "Priority": priority,
+        "Tags": tags,
         "Click": item.url,
     }
     if settings.ntfy_token:
@@ -532,11 +661,13 @@ def build_ntfy_request(settings: Settings, item: Listing) -> tuple[str, dict[str
     return url, headers, body
 
 
-def send_ntfy(settings: Settings, item: Listing, client: Client | None = None) -> None:
+def send_ntfy(
+    settings: Settings, item: Listing, client: Client | None = None, category: str = "buy"
+) -> None:
     if not settings.ntfy_topic:
-        LOG.warning("MATCH (no NTFY_TOPIC configured): %s", asdict(item))
+        LOG.warning("MATCH %s (no NTFY_TOPIC configured): %s", category, asdict(item))
         return
-    url, headers, body = build_ntfy_request(settings, item)
+    url, headers, body = build_ntfy_request(settings, item, category)
     poster = client or Client(settings.timeout)
     status_code, resp_text = poster.post(url, data=body.encode("utf-8"), headers=headers)
     if status_code >= 400:
@@ -644,16 +775,19 @@ def process_cycle_state(
     now: float | None = None,
 ) -> dict[str, Any]:
     ts = time.time() if now is None else now
-    matches = sorted(
-        (x for x in items if is_target_match(x, settings)),
-        key=lambda x: (x.price, -x.memory_gb, -x.storage_gb),
+    sort_key = lambda x: (x.price, -x.memory_gb, -x.storage_gb)  # noqa: E731
+    matches = sorted((x for x in items if is_target_match(x, settings)), key=sort_key)
+    offers = sorted(
+        (x for x in items if not is_target_match(x, settings) and is_offer_match(x, settings)),
+        key=sort_key,
     )
     LOG.info(
-        "cycle: %d listings parsed, %d matches ($%.0f-$%.0f); errors=%s",
+        "cycle: %d listings parsed, %d matches, %d offer targets ($%.0f-$%.0f); errors=%s",
         len(items),
         len(matches),
+        len(offers),
         settings.min_price,
-        settings.max_price,
+        highest_price_cap(settings),
         sorted(errors) or "none",
     )
 
@@ -661,22 +795,32 @@ def process_cycle_state(
     health_sent = update_source_health(settings, state, errors, active_sources, ts, client=client)
 
     deal_sent = 0
-    for item in matches:
-        old = state["listings"].get(item.key)
-        notify = (
-            not old
-            or item.price < float(old.get("last_notified_price", 1e18)) - 0.009
-            or ts - float(old.get("last_seen", ts)) >= settings.realert_hours * 3600
-        )
-        if notify:
-            send_ntfy(settings, item, client=client)
-            deal_sent += 1
+    offer_sent = 0
+    for category, group in (("buy", matches), ("offer", offers)):
+        realert_hours = settings.realert_hours if category == "buy" else settings.offer_realert_hours
+        for item in group:
+            old = state["listings"].get(item.key)
+            notify = (
+                not old
+                or item.price < float(old.get("last_notified_price", 1e18)) - 0.009
+                or ts - float(old.get("last_seen", ts)) >= realert_hours * 3600
+                # Upgrade: was only a negotiation target, now buyable within the cap.
+                or (category == "buy" and old.get("category") == "offer")
+            )
+            if notify:
+                send_ntfy(settings, item, client=client, category=category)
+                if category == "buy":
+                    deal_sent += 1
+                else:
+                    offer_sent += 1
 
-        record = old or {}
-        record.update({"last_seen": ts, "last_price": item.price, "listing": asdict(item)})
-        if notify:
-            record.update({"last_notified_price": item.price, "last_notified_at": ts})
-        state["listings"][item.key] = record
+            record = old or {}
+            record.update(
+                {"last_seen": ts, "last_price": item.price, "category": category, "listing": asdict(item)}
+            )
+            if notify:
+                record.update({"last_notified_price": item.price, "last_notified_at": ts})
+            state["listings"][item.key] = record
 
     cutoff = ts - 30 * 86400
     state["listings"] = {
@@ -696,6 +840,8 @@ def process_cycle_state(
                 "min_memory_gb": settings.min_memory_gb,
                 "storage_gb_range": [settings.min_storage_gb, settings.max_storage_gb],
                 "price_range_usd": [settings.min_price, settings.max_price],
+                "price_caps": [list(c) for c in settings.price_caps],
+                "best_offer_headroom": settings.best_offer_headroom,
                 "conditions": list(settings.allowed_conditions),
                 "buy_now_only": True,
             },
@@ -707,7 +853,9 @@ def process_cycle_state(
         "listings": len(items),
         "matches": len(matches),
         "match_items": [asdict(m) for m in matches],
+        "offer_targets": len(offers),
         "notifications_sent": deal_sent,
+        "offer_notifications_sent": offer_sent,
         "health_notifications_sent": health_sent,
         "error_sources": sorted(errors),
     }
@@ -739,8 +887,10 @@ def start_health_server(port: int) -> None:
 def run_once(settings: Settings, client: Client) -> dict[str, Any]:
     from sources import scrape_all_sources
 
-    items, errors, active_sources = scrape_all_sources(client, settings)
     state = load_state(settings.state_path)
+    items, errors, active_sources = scrape_all_sources(
+        client, settings, ebay_state=state.setdefault("ebay", {})
+    )
     result = process_cycle_state(settings, items, errors, active_sources, state, client=client)
     save_state(settings.state_path, state)
     return result

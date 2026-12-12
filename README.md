@@ -21,7 +21,7 @@ Automated deal tracker for **16-inch MacBook Pro** configurations with **ntfy** 
 - **OWC / MacSales** (`owc`) — monitors Used/Refurbished 16-inch M4 & M5 configurations (`Used, Excellent` / `Used, Premium Condition`)
 - **Abt Electronics** (`abt`) — searches in-stock 16-inch M4/M5 MacBook Pros
 - **Slickdeals RSS** (`slickdeals`) — catches flash sales & open-box/refurbished deals from Best Buy, Costco, Walmart, Amazon, Woot, B&H, etc.
-- **eBay Browse API** (`ebay`) — optional official API (`EBAY_CLIENT_ID` + `EBAY_CLIENT_SECRET`), filtered to `FIXED_PRICE` (Buy It Now) + `New` / `Certified` / `Excellent` / `Very Good Refurbished`
+- **eBay Browse API** (`ebay`) — optional official API (`EBAY_CLIENT_ID` + `EBAY_CLIENT_SECRET`), filtered to `FIXED_PRICE` (Buy It Now) + `New` / `Open Box` / `Certified` / `Excellent` / `Very Good Refurbished` from sellers with ≥98% positive feedback and ≥50 ratings. See [eBay deal logic](#ebay-deal-logic).
 - **Best Buy** (`bestbuy`) — optional official API (`BESTBUY_API_KEY`) or opt-in HTML (`ENABLE_BESTBUY_HTML=true`)
 - **B&H Photo** (`bh`), **Micro Center** (`microcenter`), **Amazon** (`amazon`), **Adorama** (`adorama`) — opt-in via environment flags (note: AppleInsider already tracks B&H, Amazon, Adorama, and Expercom prices)
 
@@ -132,3 +132,34 @@ Run tests:
 ```bash
 uv run python -m unittest discover -s tests -v
 ```
+
+## eBay deal logic
+
+Everything uses the official Browse API with an application token (no buyer login, no cookies, nothing is ever bought, bid on or offered automatically).
+
+**Search.** Three searches per minute: M4 and M5 sorted by newly listed, plus one rotating high-RAM query. The price window reaches `EBAY_SEARCH_HEADROOM` ($350) above your highest cap, because a public coupon can bring a listing under the cap. Conditions searched: New, Open Box, Certified, Excellent and Very Good Refurbished.
+
+**Seller floor.** Listings from sellers under `EBAY_MIN_FEEDBACK_PCT` (98%) or `EBAY_MIN_FEEDBACK_SCORE` (50 ratings) are dropped. The data comes in the search results, so this costs no extra calls.
+
+**getItem enrichment.** One extra call per listing, made only for promising candidates and in this order:
+1. Listings that would alert. Their condition notes are checked for red flags such as MDM, Activation Lock, parts only or liquid damage; negated mentions like "no MDM" are ignored. Return terms and battery health or cycle count, when present, go into the alert.
+2. Listings over the cap that show `availableCoupons`. The coupon's real discount, code and expiry are read from getItem.
+3. Best Offer listings within `BEST_OFFER_HEADROOM` of the cap.
+4. Listings whose title is missing chip, RAM, SSD or screen size. These are filled in from the item specifics; the title always wins where both exist.
+
+Results are cached for up to 6 hours in the existing DynamoDB state item, as derived fields only, in line with eBay's caching rules. A listing is looked up again only after its price changes or the cache expires.
+
+**Budget.** `EBAY_DAILY_CALL_BUDGET` (4,900 of eBay's 5,000 a day) is counted on the eBay day, which runs midnight to midnight Pacific. Every search still due today is reserved first, so getItem only spends what is left over: about 580 calls a day, at most `EBAY_MAX_LOOKUPS_PER_CYCLE` per minute. When the budget runs out, lookups wait, but alerts for listings already under the cap still go out.
+
+**Alert types.**
+- `MBP 16" Deal` (urgent): you can buy it now at or under the cap. Coupon prices count only when getItem confirms the coupon, and the alert shows the coupon code, the discount and the list price. A coupon flag that hasn't been checked is never treated as a discount.
+- `MBP 16" Offer target` (high): a Best Offer listing between the cap and cap + `BEST_OFFER_HEADROOM`. It re-alerts every 24 hours, and is promoted to a Deal alert if the price drops under the cap.
+
+**Per-config caps.** For example, `PRICE_CAPS="M4 Max:48:*=2700;*:*:2TB=2650"` (`CHIP:RAM:STORAGE=USD`, `*` = any). When several rules match, the highest cap wins. Anything that matches no rule uses `MAX_PRICE`.
+
+**Limitations.** Some things can't be done reliably through the official APIs:
+- Personalized coupons and private seller offers aren't visible to application tokens.
+- Auto-applied checkout promotions don't always appear in `availableCoupons`.
+- Sales tax isn't included.
+- A listing that disappears isn't treated as sold.
+- No long-term price history is kept, because of eBay's data-retention rules.

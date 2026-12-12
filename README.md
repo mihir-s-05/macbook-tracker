@@ -21,7 +21,7 @@ Automated deal tracker for **16-inch MacBook Pro** configurations with **ntfy** 
 - **OWC / MacSales** (`owc`) — monitors Used/Refurbished 16-inch M4 & M5 configurations (`Used, Excellent` / `Used, Premium Condition`)
 - **Abt Electronics** (`abt`) — searches in-stock 16-inch M4/M5 MacBook Pros
 - **Slickdeals RSS** (`slickdeals`) — catches flash sales & open-box/refurbished deals from Best Buy, Costco, Walmart, Amazon, Woot, B&H, etc.
-- **eBay Browse API** (`ebay`) — optional official API (`EBAY_CLIENT_ID` + `EBAY_CLIENT_SECRET`), filtered to `FIXED_PRICE` (Buy It Now) + `New` / `Open Box` / `Certified` / `Excellent` / `Very Good Refurbished` from sellers with ≥98% positive feedback and ≥50 ratings. See [eBay deal logic](#ebay-deal-logic).
+- **eBay Browse API** (`ebay`) — optional official API (`EBAY_CLIENT_ID` + `EBAY_CLIENT_SECRET`), filtered to `FIXED_PRICE` (Buy It Now) + `New` / `Certified` / `Excellent` / `Very Good Refurbished` from sellers with ≥98% positive feedback and ≥50 ratings. See [eBay deal logic](#ebay-deal-logic).
 - **Best Buy** (`bestbuy`) — optional official API (`BESTBUY_API_KEY`) or opt-in HTML (`ENABLE_BESTBUY_HTML=true`)
 - **B&H Photo** (`bh`), **Micro Center** (`microcenter`), **Amazon** (`amazon`), **Adorama** (`adorama`) — opt-in via environment flags (note: AppleInsider already tracks B&H, Amazon, Adorama, and Expercom prices)
 
@@ -137,7 +137,7 @@ uv run python -m unittest discover -s tests -v
 
 Everything uses the official Browse API with an application token (no buyer login, no cookies, nothing is ever bought, bid on or offered automatically).
 
-**Search.** Three searches per minute: M4 and M5 sorted by newly listed, plus one rotating high-RAM query. The price window reaches `EBAY_SEARCH_HEADROOM` ($350) above your highest cap, because a public coupon can bring a listing under the cap. Conditions searched: New, Open Box, Certified, Excellent and Very Good Refurbished.
+**Search.** Three searches per minute: M4 and M5 sorted by newly listed, plus one rotating high-RAM query. The price window reaches `EBAY_SEARCH_HEADROOM` ($350) above your highest cap, because a public coupon can bring a listing under the cap. Conditions searched: New, Certified, Excellent and Very Good Refurbished.
 
 **Seller floor.** Listings from sellers under `EBAY_MIN_FEEDBACK_PCT` (98%) or `EBAY_MIN_FEEDBACK_SCORE` (50 ratings) are dropped. The data comes in the search results, so this costs no extra calls.
 

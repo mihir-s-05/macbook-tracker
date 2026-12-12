@@ -926,12 +926,11 @@ EBAY_SEARCH_URL = "https://api.ebay.com/buy/browse/v1/item_summary/search"
 EBAY_ITEM_URL = "https://api.ebay.com/buy/browse/v1/item/"
 EBAY_CONDITION_MAP = {
     "1000": "new",
-    "1500": "open_box",
     "2000": "very_good_refurbished",  # Certified - Refurbished
     "2010": "very_good_refurbished",  # Excellent - Refurbished
     "2020": "very_good_refurbished",  # Very Good - Refurbished
 }
-EBAY_CONDITION_IDS = "1000|1500|2000|2010|2020"
+EBAY_CONDITION_IDS = "1000|2000|2010|2020"
 EBAY_SEARCH_CALLS_PER_CYCLE = 3
 EBAY_MAX_CACHE_ENTRIES = 150
 
@@ -1030,9 +1029,11 @@ def scrape_ebay_api(
         buying_opts = set(item.get("buyingOptions") or [])
         buy_now = "FIXED_PRICE" in buying_opts
         cond_id = str(item.get("conditionId") or "")
-        cond = EBAY_CONDITION_MAP.get(cond_id) or classify_condition(
-            f"{item.get('condition', '')} {title}"
-        )
+        if cond_id:
+            # eBay's structured condition is authoritative; anything unmapped (Open Box, Used...) is out.
+            cond = EBAY_CONDITION_MAP.get(cond_id, "excluded")
+        else:
+            cond = classify_condition(f"{item.get('condition', '')} {title}")
         if not title or not item_id or not url:
             continue
         out.append(

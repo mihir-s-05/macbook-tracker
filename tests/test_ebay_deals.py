@@ -145,11 +145,11 @@ class TestOfferCategory(unittest.TestCase):
 
 
 class TestEbayParsing(unittest.TestCase):
-    def test_seller_filter_open_box_best_offer_and_coupon_flag(self) -> None:
+    def test_seller_filter_best_offer_and_coupon_flag(self) -> None:
         payload = json.dumps(
             {
                 "itemSummaries": [
-                    summary("good", 'MacBook Pro 16" M4 Pro 48GB 1TB SSD', 2400, cond="1500",
+                    summary("good", 'MacBook Pro 16" M4 Pro 48GB 1TB SSD', 2400, cond="2020",
                             opts=("FIXED_PRICE", "BEST_OFFER"), coupon=True),
                     summary("lowpct", 'MacBook Pro 16" M4 Pro 48GB 1TB SSD', 2300, pct="96.0"),
                     summary("newseller", 'MacBook Pro 16" M4 Pro 48GB 1TB SSD', 2300, pct="0.0", score=0),
@@ -159,11 +159,17 @@ class TestEbayParsing(unittest.TestCase):
         items = scrape_ebay_api(payload, min_feedback_pct=98, min_feedback_score=50)
         self.assertEqual([i.source_id for i in items], ["good"])
         good = items[0]
-        self.assertEqual(good.condition, "open_box")
+        self.assertEqual(good.condition, "very_good_refurbished")
         self.assertTrue(good.best_offer and good.coupon_unverified)
         self.assertEqual((good.seller_feedback_pct, good.seller_feedback_score), (99.7, 5000))
         self.assertTrue(is_target_match(good, Settings()))
         self.assertEqual(len(scrape_ebay_api(payload)), 3)  # filter off by default
+
+    def test_open_box_is_not_a_match(self) -> None:
+        payload = json.dumps({"itemSummaries": [summary("ob", 'MacBook Pro 16" M4 Pro 48GB 1TB SSD', 2300, cond="1500")]})
+        item = scrape_ebay_api(payload)[0]
+        self.assertNotIn(item.condition, Settings().allowed_conditions)
+        self.assertFalse(is_target_match(item, Settings()))
 
     def test_item_detail_coupon_returns_aspects_battery(self) -> None:
         d = item_detail(
@@ -261,7 +267,7 @@ class TestFetchEbayEnrichment(unittest.TestCase):
         state: dict = {"budget": {"day": "2026-12-11", "calls": 1000, "lookups": 0}}
         items = self.run_fetch(state, NOON_PST)
         self.assertIn("price:[1200..2850]", self.fake.filters[0])
-        self.assertIn("conditionIds:{1000|1500|2000|2010|2020}", self.fake.filters[0])
+        self.assertIn("conditionIds:{1000|2000|2010|2020}", self.fake.filters[0])
         self.assertEqual(sorted(self.fake.item_calls), ["cheap", "coupon"])  # not toohigh / 24GB
         self.assertEqual(items["coupon"].price, 2475.0)
         self.assertEqual(items["coupon"].coupon_code, "NICEFIND10")

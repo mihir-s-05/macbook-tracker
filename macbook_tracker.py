@@ -216,7 +216,6 @@ class Settings:
         "new",
         "apple_certified_refurbished",
         "very_good_refurbished",
-        "open_box",
     )
     poll_seconds: int = 60
     timeout: int = 20
@@ -263,7 +262,7 @@ class Settings:
             x.strip().lower()
             for x in os.getenv(
                 "ALLOWED_CONDITIONS",
-                "new,apple_certified_refurbished,very_good_refurbished,open_box",
+                "new,apple_certified_refurbished,very_good_refurbished",
             ).split(",")
             if x.strip()
         )
